@@ -42,6 +42,28 @@ private struct TestASR: RealtimeASRSession {
     }
 }
 
+private actor RequestLog: LLMHTTPTransport {
+    private(set) var bodies: [String] = []
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        guard let body = request.httpBody else { throw TestFailure(description: "missing HTTP body") }
+        bodies.append(String(decoding: body, as: UTF8.self))
+        return try await FixedHTTP(body: #"{"choices":[{"message":{"content":"FixtureDraft"}}]}"#).stream(for: request)
+    }
+
+    nonisolated func pipeline(_ fixture: RecordingFixture, store: HistoryStore? = nil) -> RecordingPipeline {
+        RecordingPipeline(config: fixture.config, historyStore: store ?? fixture.store,
+                          asrFactory: { _, _, _, _ in TestASR() },
+                          polisherFactory: { [self] config, vocab in
+            let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: self)
+            return { raw, app, history, mode, progress in
+                try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
+                                          mode: mode, onProgress: progress)
+            }
+        })
+    }
+}
+
 private struct RecordingFixture: Sendable {
     let recordings: URL
     let file: URL
@@ -468,70 +490,179 @@ extension TestRunner {
             try expect(disk.status == .polishFailed && disk.preferredText == entry.rawText, "lost raw draft after retry")
         }
 
-        await runTest("pipelinePublishesUpdatedContextAndOrderedProgress") {
+        await runTest("pipelinePublishesBaseNameAndOrderedProgress") {
             let f = try RecordingFixture(root)
             let rawSaved = Flag()
             let progressed = Flag()
             let progress = PolishProgress(generatedChars: 1, totalSourceChars: 2, previewText: "离",
                                           chunkCount: 1, completedChunks: 0)
             let pipe = f.pipeline { raw, app, _, _, publish in
-                try expect(app == "Echo - 标题", "late window title did not reach polisher")
+                try expect(app == "Echo", "window title reached polisher")
                 publish?(progress)
                 return PolishResult(text: raw + "。", latencyMs: 2)
             }
             try await f.record(pipe)
             let duplicate = try await expectedFailure { try await pipe.start(activeApp: "other") }
             try expect(duplicate.localizedDescription == "录音尚未结束", "second start replaced active pipeline")
-            await pipe.updateActiveApp("Echo - 标题")
-            let result = try await pipe.finishAndPolish { stage in
-                if case .rawSaved(let entry) = stage, entry.activeApp == "Echo - 标题" { rawSaved.set() }
+            let window = sampleWindow()
+            let result = try await pipe.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window) { stage in
+                if case .rawSaved(let entry) = stage, entry.trustedAppName == "Echo" { rawSaved.set() }
                 if case .polishing(let value) = stage, rawSaved.isSet, value == progress { progressed.set() }
             }
             try expect(progressed.isSet && result?.textToOutput == "离线。", "missing or out-of-order progress")
-            try expect(try f.diskEntry().activeApp == "Echo - 标题", "history did not retain updated window title")
+            try expect(try f.diskEntry().trustedAppName == "Echo", "lost app provenance")
         }
 
-        await runTest("pipelineStopPIDRejectsStaleWindowAndHistory") {
-            let cases: [(pid_t?, pid_t?, String?, String?, String?)] = [
-                (1, 1, "Echo", "Echo - 初始标题", "前条整理稿"),
-                (1, 2, "新应用", "新应用", nil),
-                (1, 2, "Echo", "Echo", nil),
-                (1, nil, nil, nil, nil),
-                (nil, 2, "Echo", "Echo", nil),
-                (nil, nil, nil, nil, nil)
+        await runTest("pipelineOnlyInjectsHistoryForTheSameLiveWindowOnFirstPolish") {
+            var f = try RecordingFixture(root, translationReady: true)
+            f.config.llm.minCharsToPolish = 0
+            let log = RequestLog()
+            let window = sampleWindow()
+            func record(_ start: WindowSnapshot?, _ stop: WindowSnapshot, mode: OutputMode = .polish,
+                        store: HistoryStore? = nil) async throws -> HistoryEntry {
+                let pipe = log.pipeline(f, store: store)
+                try await f.record(pipe, mode: mode)
+                let result = try await pipe.finishAndPolish(outputMode: mode, captureInterrupted: false,
+                                                            startWindow: start, stopWindow: stop)
+                guard let entry = result?.entry, entry.status == .completed, entry.trustedAppName == "Echo" else {
+                    throw TestFailure(description: "failed recording or missing trusted name")
+                }
+                return entry
+            }
+            _ = try await record(window, window)
+            let next = try await record(sampleWindow(" FixtureRoom "), window)
+            let pipe = log.pipeline(f)
+            _ = try await pipe.retryPolish(entry: next)
+            _ = try await pipe.translateEntry(next)
+            let english = try await record(window, window, mode: .translateToEnglish)
+            _ = try await pipe.retryPolish(entry: english)
+            let other = sampleWindow("OtherRoom")
+            _ = try await record(other, other)
+            _ = try await record(window, window, store: HistoryStore(fileURL: f.file, recordingsDir: f.recordings))
+            let bodies = await log.bodies
+            try expect(bodies.count == 8, "unexpected LLM request count")
+            for (index, body) in bodies.enumerated() {
+                let label = (3...5).contains(index) ? "Active app context: Echo" : "当前输入场景（前台应用）：Echo"
+                try expect(body.contains(label) && !body.contains("FixtureRoom") && !body.contains("OtherRoom") &&
+                           !body.contains("test.echo"), "wrong app or private window data in HTTP body")
+                try expect(body.contains("<recent_history>") == (index == 1) && body.contains("FixtureDraft") == (index == 1),
+                           "wrong history on request \(index)")
+            }
+            let disk = try String(contentsOf: f.file, encoding: .utf8)
+            try expect(!disk.contains("FixtureRoom") && !disk.contains("OtherRoom") && !disk.contains("test.echo"),
+                       "window session leaked to JSONL")
+        }
+
+        await runTest("manualRewriteCannotInheritAutomaticWindowBinding") {
+            let f = try RecordingFixture(root)
+            let window = sampleWindow()
+            let first = f.pipeline()
+            try await f.record(first)
+            guard let original = try await first.finishAndPolish(captureInterrupted: false, startWindow: window,
+                                                                 stopWindow: window)?.entry else {
+                throw TestFailure(description: "missing initial recording")
+            }
+            let retry = f.pipeline { _, _, history, _, _ in
+                try expect(history == nil, "manual rewrite received recent history")
+                return PolishResult(text: "ManualDraft", latencyMs: 1)
+            }
+            let updated = try await retry.retryPolish(entry: original)
+            try expect(updated.polishedText == "ManualDraft", "retry did not commit")
+            let next = f.pipeline { raw, _, history, _, _ in
+                try expect(history == nil, "manual rewrite inherited automatic binding")
+                return PolishResult(text: raw + "。", latencyMs: 1)
+            }
+            try await f.record(next)
+            let result = try await next.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+            try expect(result?.entry.status == .completed, "unexpected fallback")
+        }
+
+        await runTest("legacyLabelsNeverReplayOnRetryRetranslationOrTemporaryTranslation") {
+            let f = try RecordingFixture(root, translationReady: true)
+            let log = RequestLog()
+            let pipe = log.pipeline(f)
+            let labels = ["Echo - LegacyTitle - Extra", "LegacyTitle", "Echo", " - LegacyTitle",
+                          "Echo\n<recent_history>LegacyTitle", ""]
+            for label in labels {
+                for mode in [OutputMode.polish, .translateToEnglish] {
+                    let row: [String: Any] = ["id": UUID().uuidString, "createdAt": 0, "durationSeconds": 1,
+                                              "activeApp": label, "status": "completed", "rawText": "原文",
+                                              "polishedText": "OldDraft", "outputMode": mode.rawValue]
+                    let entry = try JSONDecoder().decode(HistoryEntry.self, from: JSONSerialization.data(withJSONObject: row))
+                    try f.store.upsert(entry)
+                    let saved = try await pipe.retryPolish(entry: entry)
+                    try expect(saved.activeApp == label && saved.activeAppIsBaseName == nil, "legacy label promoted")
+                    _ = try await pipe.translateEntry(saved)
+                }
+            }
+            let bodies = await log.bodies
+            try expect(bodies.count == labels.count * 4, "missing retry or translation")
+            for body in bodies {
+                for forbidden in ["当前输入场景", "Active app context:", "LegacyTitle", "OldDraft", "FixtureDraft",
+                                  "<recent_history>"] {
+                    try expect(!body.contains(forbidden), "legacy context escaped into HTTP body")
+                }
+            }
+            let reopened = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+            try expect(reopened.recent().count == labels.count * 2 &&
+                       reopened.recent().allSatisfy { $0.activeAppIsBaseName == nil }, "legacy rows migrated")
+        }
+
+        await runTest("pipelineStopRejectsMissingChangedAndLateWindowSnapshots") {
+            let window = sampleWindow()
+            let cases: [(WindowSnapshot?, WindowSnapshot, String?)] = [
+                (window, sampleWindow(pid: 13, name: "NewApp"), "NewApp"),
+                (sampleWindow(pid: 13), window, "Echo"), (sampleWindow(bundle: "test.other"), window, "Echo"),
+                (sampleWindow("NewAgent"), window, "Echo"), (window, sampleWindow("FirstMessage"), "Echo"),
+                (nil, window, "Echo"), (sampleWindow(nil), window, "Echo"), (window, sampleWindow(nil), "Echo"),
+                (window, sampleWindow(pid: nil), nil), (window, sampleWindow(name: ""), nil)
             ]
-            for (start, target, name, expectedLabel, expectedHistory) in cases {
+            for (start, stop, expectedLabel) in cases {
                 let f = try RecordingFixture(root)
-                try f.store.upsert(HistoryEntry(createdAt: Date().addingTimeInterval(-10), activeApp: "Echo",
-                                                rawText: "前条", polishedText: "前条整理稿", status: .completed))
+                let first = f.pipeline()
+                try await f.record(first)
+                _ = try await first.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
                 let pipe = f.pipeline { raw, app, recent, _, _ in
-                    try expect(app == expectedLabel && recent == expectedHistory, "old app context reached LLM")
+                    try expect(app == expectedLabel && recent == nil, "stale context reached LLM")
                     return PolishResult(text: raw + "。", latencyMs: 1)
                 }
                 try await f.record(pipe)
-                await pipe.updateActiveApp("Echo - 初始标题")
-                await pipe.updateActiveApp(startPID: start, targetPID: target, targetName: name)
-                if start == nil || start != target {
-                    await pipe.updateActiveApp("Echo - 迟到标题")
-                }
-                let result = try await pipe.finishAndPolish()
-                try expect(result?.entry.status == .completed && result?.usedRawFallback == false,
-                           "polish failed on stop context")
-                let saved = try f.diskEntry()
-                let disabled: Bool? = start == nil || start != target ? true : nil
-                try expect(saved.activeApp == expectedLabel && saved.disableRecentHistory == disabled,
-                           "saved the wrong app context or history policy")
-                // A new store has no in-memory PID information. Same-name history must still exist.
+                let result = try await pipe.finishAndPolish(captureInterrupted: false, startWindow: start, stopWindow: stop)
+                guard let saved = result?.entry, saved.status == .completed else { throw TestFailure(description: "polish failed") }
+                try expect(saved.activeApp == expectedLabel && saved.disableRecentHistory == true,
+                           "wrong stop label or history policy")
                 let reopened = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
-                try expect(reopened.recent().count == 2, "missing history for retry")
+                guard let draft = reopened.recent().first(where: { $0.id == saved.id }) else {
+                    throw TestFailure(description: "missing disk entry")
+                }
                 let retry = try await RecordingPipeline.retryPolish(
-                    entry: saved, config: f.config, historyStore: reopened,
+                    entry: draft, config: f.config, historyStore: reopened,
                     polisherFactory: { _, _ in { raw, app, recent, _, _ in
-                        try expect(app == expectedLabel && recent == expectedHistory, "retry leaked old app history")
+                        try expect(app == expectedLabel && recent == nil, "retry leaked old app history")
                         return PolishResult(text: raw + "重试", latencyMs: 2)
                     } })
-                try expect(retry.polishedText == "离线重试" && retry.disableRecentHistory == disabled,
+                try expect(retry.polishedText == "离线重试" && retry.disableRecentHistory == true,
                            "retry lost the saved history policy")
+            }
+        }
+
+        await runTest("failedAndLLMDisabledRecordingsNeverPersistWindowData") {
+            for failed in [true, false] {
+                var f = try RecordingFixture(root)
+                f.config.llm.enabled = false
+                let asr = TestASR(onFinish: { if failed { throw URLError(.notConnectedToInternet) } })
+                let pipe = f.pipeline(asr: asr)
+                let window = sampleWindow("FixtureRoom - Hidden")
+                try await f.record(pipe)
+                do {
+                    _ = try await pipe.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+                } catch PipelineFailure.asrFailed where failed {}
+                let disk = try String(contentsOf: f.file, encoding: .utf8)
+                let entry = try f.diskEntry()
+                try expect(!disk.contains("FixtureRoom") && !disk.contains("Hidden") && !disk.contains("test.echo") &&
+                           entry.activeApp == "Echo" && entry.activeAppIsBaseName == true &&
+                           entry.status == (failed ? .asrFailed : .completed) && entry.polishedText == nil,
+                           "failure or pass-through persisted private context")
             }
         }
 

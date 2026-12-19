@@ -28,13 +28,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let drained = DispatchGroup()
         var drainTask: Task<Void, Never>?
         var startTask: Task<Void, Never>?
-        var contextTask: Task<Void, Never>?
+        var contextTask: Task<ActiveWindowContext, Never>?
         var polishingTask: Task<Void, Never>?
         // A synchronous rawSaved callback can precede a failure before the main queue runs.
         let savedFlag = OSAllocatedUnfairLock(initialState: false)
         var rawSaved: Bool { savedFlag.withLock { $0 } }
         var restoreFailed = false
-        var startPID: pid_t?
         var targetPID: pid_t?
 
         func markStop() {
@@ -340,8 +339,6 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session.latency = RecordingLatency()
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
-        session.startPID = front.pid
-        let label = PromptBuilder.formatActiveAppContext(appName: front.name, windowTitle: nil)
 
         session.startTask = Task { @MainActor [weak self] in
             guard let self, self.activeSession?.id == id, !Task.isCancelled else { return }
@@ -353,7 +350,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 guard granted else { throw AudioCaptureError.permissionDenied }
 
-                try await pipe.start(activeApp: label, outputMode: session.outputMode)
+                let canMatch = outputMode == .polish && self.config.llm.enabled &&
+                    front == ActiveWindowContext.currentFrontApp()
+                session.contextTask = ActiveWindowContext.capture(front, readTitle: canMatch)
+                try await pipe.start(activeApp: front.name, outputMode: session.outputMode)
                 guard self.activeSession?.id == id, !Task.isCancelled else {
                     await pipe.cancel()
                     return
@@ -397,12 +397,6 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.updateStatusBarAppearance()
                 self.startElapsedTimer(since: now, sessionID: id)
-
-                session.contextTask = Task.detached(priority: .utility) { [weak self] in
-                    let enriched = ActiveWindowContext.resolveLabel(appName: front.name, pid: front.pid)
-                    guard !Task.isCancelled, await self?.activeSession?.id == id else { return }
-                    await pipe.updateActiveApp(enriched)
-                }
             } catch {
                 await pipe.cancel()
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
@@ -422,7 +416,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopElapsedTimer()
         let target = ActiveWindowContext.currentFrontApp()
         session.targetPID = target.pid
-        session.contextTask?.cancel()
+        let startContext = session.contextTask
+        startContext?.cancel() // A lookup still pending at stop cannot establish the start window.
+        let stopContext = ActiveWindowContext.capture(target, readTitle: session.outputMode == .polish && config.llm.enabled)
+        session.contextTask = stopContext
         let drained = capture.stop(drainTail: true)
         let captureInterrupted = interrupted || !drained
         session.captureSession = nil
@@ -439,7 +436,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let id = session.id
         session.polishingTask = Task { @MainActor [weak self] in
             await session.drainTask?.value
-            await pipe.updateActiveApp(startPID: session.startPID, targetPID: target.pid, targetName: target.name)
+            let stop = await stopContext.value
+            let start = await startContext?.value
             guard let self, self.activeSession?.id == id, !Task.isCancelled else {
                 await pipe.cancel(keepingAudio: true)
                 return
@@ -448,7 +446,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let saved = session.savedFlag
                 let result = try await pipe.finishAndPolish(
-                    outputMode: session.outputMode, captureInterrupted: captureInterrupted, latency: latency
+                    outputMode: session.outputMode, captureInterrupted: captureInterrupted,
+                    startWindow: stop.matchingStart(start), stopWindow: stop.snapshot, latency: latency
                 ) { [weak self] stage in
                     if case .rawSaved = stage { saved.withLock { $0 = true } }
                     Task { @MainActor in

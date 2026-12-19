@@ -48,7 +48,7 @@ struct EchoCLI {
 
         用法：
           echo-cli doctor                                 只读检查配置、词表与 API Key 就绪状态
-          echo-cli polish [--translate] [--app <名称>] <文本>  测试中文整理或单步英文直译
+          echo-cli polish [--translate] [--app <应用基础名>] <文本>  测试中文整理或单步英文直译
           echo-cli replay [--fast] [--no-polish | --translate] [--verbose] [--save-history | --no-history] <audio.wav|pcm>
                                                           回放 16kHz 单声道音频，默认隔离历史与录音（同 --no-history）
                                                           --save-history 才写入所选配置目录
@@ -94,7 +94,7 @@ struct EchoCLI {
                 guard let name = arguments.next(), !name.hasPrefix("--"), !name.isEmpty else {
                     usageError("--app 需要应用名称")
                 }
-                activeApp = name
+                activeApp = name // Both modes sanitize this in PromptBuilder.
             default:
                 guard !arg.hasPrefix("--") else { usageError("未知选项：\(arg)") }
                 textParts.append(arg)

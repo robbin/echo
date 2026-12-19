@@ -1,6 +1,21 @@
 import EchoCore
 import Foundation
 
+func sampleWindow(_ title: String? = "FixtureRoom", pid: pid_t? = 12,
+                  bundle: String? = "test.echo", name: String? = "Echo") -> WindowSnapshot {
+    WindowSnapshot(pid: pid, bundleIdentifier: bundle, appName: name, windowTitle: title)
+}
+
+private func recent(_ entries: [HistoryEntry], now: Date, raw: String = "继续",
+                    mode: OutputMode = .polish) throws -> String? {
+    let window = sampleWindow()
+    guard let session = window.matchingSession(start: window) else { throw TestFailure(description: "no session") }
+    let history = RecentHistoryContext()
+    for entry in entries { history.remember(id: entry.id, session: session) }
+    let draft = HistoryEntry(id: "current", activeApp: "Echo", rawText: raw, outputMode: mode)
+    return history.build(for: draft, session: session, entries: entries, now: now)
+}
+
 private struct TestTransport: LLMHTTPTransport {
     let payload: String
 
@@ -436,117 +451,64 @@ extension TestRunner {
                        "generic endpoint received vendor-specific fields")
         }
 
-        await runTest("promptBuilderFormatsActiveAppWindowTitle") {
-            try expect(PromptBuilder.formatActiveAppContext(appName: nil, windowTitle: "  文档  ") == "文档",
-                       "title-only context not normalized")
-            try expect(PromptBuilder.formatActiveAppContext(appName: "", windowTitle: nil) == nil,
-                       "invented context for missing app and title")
-            try expect(
-                PromptBuilder.formatActiveAppContext(appName: "Cursor", windowTitle: "Polisher.swift — echo") == "Cursor - Polisher.swift — echo",
-                "app + title formatting mismatch"
-            )
-            try expect(
-                PromptBuilder.formatActiveAppContext(appName: "WeChat", windowTitle: "wechat") == "WeChat",
-                "duplicate window title matching app name should collapse"
-            )
-            try expect(
-                PromptBuilder.formatActiveAppContext(appName: "WeChat", windowTitle: "   \n  ") == "WeChat",
-                "blank title should fall back to app name"
-            )
-            let longTitle = "这是一个非常长的窗口标题用于测试轻量上下文截断逻辑是否能够稳定控制在限定字符数以内不会污染提示词"
-            let formatted = PromptBuilder.formatActiveAppContext(appName: "Chrome", windowTitle: "  \(longTitle)\n第二行  ", maxTitleChars: 20)
-            try expect(formatted?.hasPrefix("Chrome - ") == true, "missing Chrome prefix")
-            try expect(formatted?.hasSuffix("…") == true, "long title should truncate with ellipsis")
-            try expect((formatted?.count ?? 0) <= "Chrome - ".count + 20, "truncated length exceeded limit")
+        await runTest("promptAcceptsOnlyBoundedSingleLineApplicationNames") {
+            try expect(PromptBuilder.appName("  Test   App - Hidden - Tail") == "Test App", "composite label escaped")
+            try expect(PromptBuilder.appName("  Test   App  ") == "Test App", "valid name lost")
+            for unsafe in ["", " ", " - Hidden", "- Hidden", "Echo\nHidden", "Echo\u{2028}Hidden", "Echo\u{0}Hidden",
+                           "Echo\u{202e}Hidden", "<recent_history>Hidden", "Echo</transcript>", "＜context＞",
+                           String(repeating: "长", count: 65), "A" + String(repeating: "\u{301}", count: 100)] {
+                try expect(PromptBuilder.appName(unsafe) == nil, "unsafe label accepted")
+            }
+            try expect(PromptBuilder.appName(nil) == nil, "invented app name")
         }
 
-        await runTest("recentHistoryContextOnlyAppliesToShortSameAppRecentUtterances") {
+        await runTest("windowSessionNeedsBothEndpointsAndFullDistinctTitle") {
+            let start = sampleWindow()
+            let valid = sampleWindow("  FixtureRoom \n")
+            try expect(valid.matchingSession(start: start) != nil, "trimmed title did not match")
+            try expect(valid.matchingSession(start: nil) == nil, "late start accepted")
+            for bad in [sampleWindow(nil), sampleWindow(" \t\n"), sampleWindow(" eCHo "), sampleWindow("A\u{0}B"),
+                        sampleWindow("Test   App", name: "Test App"), sampleWindow("Echo - App", name: "Echo - App"),
+                        sampleWindow(name: ""), sampleWindow(name: nil), sampleWindow(pid: nil), sampleWindow(pid: 0),
+                        sampleWindow(bundle: nil), sampleWindow(bundle: " "), sampleWindow(String(repeating: "A", count: 1025))] {
+                try expect(bad.matchingSession(start: bad) == nil && bad.matchingSession(start: start) == nil &&
+                           start.matchingSession(start: bad) == nil, "invalid endpoints established a session")
+            }
+            let prefix = String(repeating: "A", count: 100)
+            try expect(sampleWindow(prefix + "a").matchingSession(start: sampleWindow(prefix + "b")) == nil,
+                       "truncated titles collided")
+            try expect(sampleWindow("FirstMessage").matchingSession(start: sampleWindow("NewAgent")) == nil,
+                       "title change accepted")
+        }
+
+        await runTest("recentHistoryRequiresLiveWindowBindingAndCapsMemory") {
+            let window = sampleWindow()
+            guard let session = window.matchingSession(start: window) else { throw TestFailure(description: "no session") }
             let now = Date()
-            let currentSelf = HistoryEntry(
-                id: "curr",
-                createdAt: now,
-                durationSeconds: 5,
-                activeApp: "Cursor - echo",
-                rawText: "隔壁泰山已经改完了吗", polishedText: "自身", status: .completed
-            )
-            let prevSameApp = HistoryEntry(
-                id: "prev1",
-                createdAt: now.addingTimeInterval(-60),
-                durationSeconds: 10,
-                activeApp: "Cursor - old-tab",
-                rawText: "原文1",
-                polishedText: "可以把隔壁 session 的思考改成 none。", status: .completed
-            )
-            let prevLongFinishedRecently = HistoryEntry(
-                id: "prev2",
-                createdAt: now.addingTimeInterval(-250),
-                durationSeconds: 180, // finished 70s ago -> still within 180s window
-                activeApp: "Cursor - echo",
-                rawText: "原文2",
-                polishedText: "前面是一段很长的讨论，核心结论是继续用 Ollama Cloud。", status: .completed
-            )
-            let prevOtherApp = HistoryEntry(
-                id: "other",
-                createdAt: now.addingTimeInterval(-30),
-                durationSeconds: 5,
-                activeApp: "WeChat - 家人群",
-                rawText: "晚上吃什么",
-                polishedText: "晚上吃什么？", status: .completed
-            )
-            let staleSameApp = HistoryEntry(
-                id: "stale",
-                createdAt: now.addingTimeInterval(-600),
-                durationSeconds: 10,
-                activeApp: "Cursor - echo",
-                rawText: "旧记录",
-                polishedText: "十分钟前的旧记录。", status: .completed
-            )
-
-            let entries = [currentSelf, prevOtherApp, prevSameApp, prevLongFinishedRecently, staleSameApp]
-
-            // 1. Short same-app utterance picks up recent same-app entries in chronological order, skipping self & other app
-            let ctx = RecentHistoryContext.build(
-                rawTranscript: "隔壁泰山改完了吗？把星号改成 none 真的更好吗？",
-                activeApp: "Cursor - echo",
-                entries: entries,
-                now: now,
-                excludeEntryID: "curr"
-            )
-            try expect(ctx != nil && ctx?.contains("自身") == false, "expected prior context only")
-            try expect(ctx?.contains("Ollama Cloud") == true, "should include recently finished long monologue")
-            try expect(ctx?.contains("隔壁 session 的思考改成 none") == true, "should include latest same-app entry")
-            try expect(ctx?.contains("晚上吃什么") == false, "should never leak other-app history")
-            try expect(ctx?.contains("十分钟前") == false, "should exclude stale history")
-
-            // 2. Long utterance (>120 chars) must NOT attach recent history
-            let longUtterance = String(repeating: "这是一段本身语境完整的长口述内容。", count: 10)
-            let longCtx = RecentHistoryContext.build(
-                rawTranscript: longUtterance,
-                activeApp: "Cursor - echo",
-                entries: entries,
-                now: now,
-                excludeEntryID: "curr"
-            )
-            try expect(longCtx == nil, "long utterance should not include recent history")
-
-            // 3. Different app returns nil
-            let otherAppCtx = RecentHistoryContext.build(
-                rawTranscript: "帮我发一下",
-                activeApp: "Terminal - zsh",
-                entries: entries,
-                now: now,
-                excludeEntryID: "curr"
-            )
-            try expect(otherAppCtx == nil, "different app should not inherit Cursor history")
-
-            // 4. PromptBuilder places recent history inside userPrompt <recent_history> fence
-            let usr = PromptBuilder.userPrompt(
-                rawTranscript: "把星号改成 none 更好吗？",
-                activeApp: "Cursor - echo",
-                recentHistory: ctx
-            )
-            try expect(usr.contains("<recent_history>"), "userPrompt should wrap recent history in fence")
-            try expect(usr.contains("绝对不要重复输出 <recent_history> 中的任何文字"), "missing non-duplication guardrail")
+            let history = RecentHistoryContext()
+            var current = HistoryEntry(activeApp: "Echo", rawText: "继续", outputMode: .polish)
+            let prior = HistoryEntry(createdAt: now, activeApp: "Echo", rawText: "之前",
+                                     polishedText: "之前。", status: .completed, outputMode: .polish)
+            func context(_ target: WindowSnapshot = sampleWindow()) -> String? {
+                history.build(for: current, session: target.matchingSession(start: target), entries: [prior], now: now)
+            }
+            try expect(context() == nil, "unbound disk history accepted")
+            history.remember(id: prior.id, session: session)
+            for other in [sampleWindow("Other"), sampleWindow("fixtureroom"), sampleWindow(pid: 13),
+                          sampleWindow(bundle: "test.other"), sampleWindow(nil)] {
+                try expect(context(other) == nil, "different session leaked history")
+                try expect(other.matchingSession(start: window) == nil, "endpoint change accepted")
+            }
+            for i in 1...19 { history.remember(id: "other-\(i)", session: session) }
+            current.disableRecentHistory = true
+            try expect(context() == nil, "disabled draft received history")
+            current.disableRecentHistory = nil
+            current.asrWarning = "告警"
+            try expect(context() == nil, "warned draft received history")
+            current.asrWarning = nil
+            try expect(context() == "之前。", "valid binding evicted too early")
+            history.remember(id: "other-20", session: session)
+            try expect(context() == nil, "session bindings grew without bound")
         }
 
         await runTest("recentHistoryIsolatesTranslationFutureAndDisabledEntries") {
@@ -564,17 +526,16 @@ extension TestRunner {
             let future = try JSONDecoder().decode(HistoryEntry.self, from: Data(futureJSON.utf8))
             try expect(future.hasUnknownOutputMode, "future fixture did not decode")
             let entries = [disabled, english, future, entry("新稿", .polish), entry("旧稿", nil)]
-            let chinese = RecentHistoryContext.build(rawTranscript: "继续", activeApp: "Echo", entries: entries, now: now)
-            try expect(chinese == "旧稿\n新稿", "non-polish or disabled entry leaked into context")
-            let translation = RecentHistoryContext.build(rawTranscript: "继续", activeApp: "Echo", entries: entries,
-                                                         now: now, mode: .translateToEnglish)
+            let chinese = try recent(entries, now: now)
+            try expect(chinese == "新稿", "non-polish, legacy or disabled entry leaked into context")
+            let translation = try recent(entries, now: now, mode: .translateToEnglish)
             try expect(translation == nil, "translation should not receive any recent context")
         }
 
         await runTest("recentHistoryRequiresCleanCompletedPolish") {
             let now = Date()
             let good = HistoryEntry(createdAt: now, activeApp: "Echo", rawText: "原文",
-                                    polishedText: "上文", polishLatencyMs: 1, status: .completed)
+                                    polishedText: "上文", polishLatencyMs: 1, status: .completed, outputMode: .polish)
             var excluded: [HistoryEntry] = []
             for status in [HistoryStatus.rawSaved, .polishFailed, .asrFailed] {
                 var entry = good
@@ -596,10 +557,10 @@ extension TestRunner {
             }
             var unchanged = good
             unchanged.polishedText = unchanged.rawText
-            let context = RecentHistoryContext.build(
-                rawTranscript: "继续", activeApp: "Echo", entries: excluded + [good, unchanged],
-                now: now, maxItems: 20
-            )
+            for bad in excluded {
+                try expect(try recent([bad], now: now) == nil, "ineligible draft leaked")
+            }
+            let context = try recent([good, unchanged], now: now)
             try expect(context == "原文\n上文", "unpolished or warned content leaked into recent history")
         }
 
@@ -1010,28 +971,29 @@ extension TestRunner {
 
         await runTest("recentHistoryClockSkewEmptyEntriesAndBudget") {
             let now = Date(timeIntervalSince1970: 1_700_000_000)
-            func entry(_ offset: TimeInterval, _ text: String) -> HistoryEntry {
-                HistoryEntry(createdAt: now.addingTimeInterval(offset), activeApp: "Echo", rawText: "原文",
-                             polishedText: text, status: .completed)
+            func entry(_ offset: TimeInterval, _ text: String, duration: Double = 0) -> HistoryEntry {
+                HistoryEntry(createdAt: now.addingTimeInterval(offset), durationSeconds: duration,
+                             activeApp: "Echo", rawText: "原文", polishedText: text,
+                             status: .completed, outputMode: .polish)
             }
-            let recent = RecentHistoryContext.build(
-                rawTranscript: "继续", activeApp: "echo - Window",
-                entries: [entry(6, "未来"), entry(5, "边界"), entry(3, "允许"), entry(-1, " \n\t ")],
-                now: now, maxItems: 4
-            )
-            try expect(recent == "允许\n边界", "five-second tolerance or empty entry filtering failed")
-            let suffix = String(repeating: "后", count: 40)
-            let clipped = RecentHistoryContext.build(
-                rawTranscript: "短句", activeApp: "Echo", entries: [entry(-1, "需要裁掉的旧句。" + suffix)],
-                now: now, maxTotalChars: 44
-            )
-            try expect(clipped == suffix, "should discard partial sentence when a full 40-character tail fits")
+            let current = HistoryEntry(id: "current", createdAt: now, activeApp: "Echo", rawText: "原文",
+                                       polishedText: "自身", status: .completed, outputMode: .polish)
+            let ctx = try recent([entry(6, "未来"), current, entry(5, "边界"), entry(3, "允许"), entry(-1, "更早")], now: now)
+            try expect(ctx == "允许\n边界", "clock skew, ordering, self exclusion or two-item cap failed")
+            let latest = entry(-250, "长稿\n末尾", duration: 70)
+            let valid = try recent([entry(-181, "过期"), entry(-1, " \n\t "), latest], now: now,
+                                   raw: String(repeating: "甲", count: 120))
+            try expect(valid == "长稿 末尾", "age since completion or whitespace filtering failed")
+            for raw in [" \n", String(repeating: "甲", count: 121)] {
+                try expect(try recent([latest], now: now, raw: raw) == nil, "blank or long utterance received history")
+            }
+            let suffix = String(repeating: "后", count: 195)
+            try expect(try recent([entry(-1, "需要裁掉的旧句。" + suffix)], now: now) == suffix, "partial sentence kept")
             let longText = String(repeating: "前", count: 220) + "最后"
-            let bounded = RecentHistoryContext.build(rawTranscript: "短句", activeApp: "Echo",
-                                                     entries: [entry(-1, longText)], now: now)
-            try expect(bounded == String(longText.suffix(200)), "character budget did not preserve tail")
-            let empty = RecentHistoryContext.build(rawTranscript: " \n", activeApp: "Echo", entries: [entry(0, "前文")])
-            try expect(empty == nil, "blank transcript received context")
+            try expect(try recent([entry(-1, longText)], now: now) == String(longText.suffix(200)), "wrong budget")
+            let usr = PromptBuilder.userPrompt(rawTranscript: "短句", activeApp: "Echo", recentHistory: ctx)
+            try expect(usr.contains("<recent_history>\n允许\n边界\n</recent_history>") &&
+                       usr.contains("绝对不要重复输出 <recent_history> 中的任何文字"), "lost context guardrail")
         }
     }
 }

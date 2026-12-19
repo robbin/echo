@@ -274,87 +274,6 @@ public enum TranscriptChunker {
     }
 }
 
-public enum RecentHistoryContext {
-    /// Extracts compact read-only recent context for short follow-up utterances in the same app.
-    /// Returns `nil` for long utterances (> `maxRawChars`), unknown app, different app, or stale history.
-    public static func build(
-        rawTranscript: String,
-        activeApp: String?,
-        entries: [HistoryEntry],
-        now: Date = Date(),
-        maxRawChars: Int = 120,
-        maxAgeSeconds: TimeInterval = 180,
-        maxItems: Int = 2,
-        maxTotalChars: Int = 200,
-        excludeEntryID: String? = nil,
-        mode: OutputMode = .polish
-    ) -> String? {
-        guard mode == .polish else { return nil }
-        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard maxTotalChars > 0, !trimmed.isEmpty, trimmed.count <= maxRawChars else { return nil }
-        guard let targetApp = baseAppName(from: activeApp) else { return nil }
-
-        var matched: [String] = []
-        for entry in entries {
-            if let excludeEntryID, entry.id == excludeEntryID { continue }
-            let finishedAt = entry.createdAt.addingTimeInterval(max(0, entry.durationSeconds))
-            let age = now.timeIntervalSince(finishedAt)
-            // Allow up to 5 s of clock skew; exclude later recordings when retrying an older entry.
-            if age < -5 { continue }
-            if age > maxAgeSeconds { break }
-
-            guard !entry.hasUnknownOutputMode, (entry.outputMode ?? .polish) == .polish,
-                  entry.disableRecentHistory != true,
-                  entry.isCleanCompletion, let polished = entry.polishedText,
-                  // Older skips copied raw text and recorded nil (automatic) or 0 (retry) latency.
-                  polished != entry.rawText || (entry.polishLatencyMs ?? 0) > 0,
-                  let entryApp = baseAppName(from: entry.activeApp),
-                  entryApp.caseInsensitiveCompare(targetApp) == .orderedSame
-            else {
-                continue
-            }
-
-            let text = polished
-                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            matched.append(text)
-            if matched.count >= max(1, maxItems) {
-                break
-            }
-        }
-
-        guard !matched.isEmpty else { return nil }
-
-        // Present in chronological order (older -> newer) and keep the tail within maxTotalChars.
-        let combined = matched.reversed().joined(separator: "\n")
-        guard combined.count > maxTotalChars else { return combined }
-
-        let suffix = String(combined.suffix(maxTotalChars))
-        for sep in ["\n", "。", "！", "？", "，", ", "] {
-            if let range = suffix.range(of: sep) {
-                let candidate = String(suffix[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if candidate.count >= 40 {
-                    return candidate
-                }
-            }
-        }
-        return suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func baseAppName(from label: String?) -> String? {
-        guard let raw = label?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        if let range = raw.range(of: " - ") {
-            let prefix = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return prefix.isEmpty ? nil : prefix
-        }
-        return raw
-    }
-}
-
 public enum PromptBuilder {
     /// Fixed prefix system prompt for high Prompt Cache hit rate.
     public static func systemPrompt(vocab: Vocab, mode: OutputMode = .polish) -> String {
@@ -400,36 +319,18 @@ public enum PromptBuilder {
         return sections.joined(separator: "\n\n")
     }
 
-    public static func formatActiveAppContext(
-        appName: String?,
-        windowTitle: String?,
-        maxTitleChars: Int = 80
-    ) -> String? {
-        func normalize(_ raw: String?) -> String {
-            guard let raw else { return "" }
-            return raw
-                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        let app = normalize(appName)
-        let title = normalize(windowTitle)
-        guard !app.isEmpty else {
-            return title.isEmpty ? nil : truncate(title, maxChars: maxTitleChars)
-        }
-        guard !title.isEmpty, title.caseInsensitiveCompare(app) != .orderedSame else {
-            return app
-        }
-        let clipped = truncate(title, maxChars: maxTitleChars)
-        return "\(app) - \(clipped)"
-    }
-
-    private static func truncate(_ text: String, maxChars: Int) -> String {
-        let limit = max(8, maxChars)
-        guard text.count > limit else { return text }
-        let prefix = String(text.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(prefix)…"
+    /// Only for an application name supplied by the OS or explicitly by --app.
+    /// Never use this to infer provenance from a legacy history label.
+    package static func appName(_ value: String?) -> String? {
+        guard let value, !value.precomposedStringWithCompatibilityMapping.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+                || $0 == "<" || $0 == ">"
+        }) else { return nil }
+        let spaced = value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let end = spaced.range(of: " - ")?.lowerBound ?? spaced.endIndex
+        let name = spaced[..<end].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !name.hasPrefix("- "), name.unicodeScalars.count <= 64 else { return nil }
+        return name
     }
 
     public static func userPrompt(
@@ -442,7 +343,7 @@ public enum PromptBuilder {
         mode: OutputMode = .polish
     ) -> String {
         var lines: [String] = []
-        if let app = activeApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+        if let app = appName(activeApp) {
             lines.append(mode == .translateToEnglish
                 ? "Active app context: \(app)"
                 : "当前输入场景（前台应用）：\(app)")
@@ -453,7 +354,7 @@ public enum PromptBuilder {
                 : "上文末尾（仅作上下文衔接参考，绝对不要重复输出 <context> 中的任何文字；若本段开头承接上文半句，请自然理顺句首，不要留下残缺主语或省略号）：")
             lines.append("<context>\n\(context)\n</context>")
         } else if mode == .polish, let recent = recentHistory?.trimmingCharacters(in: .whitespacesAndNewlines), !recent.isEmpty {
-            lines.append("同一应用刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
+            lines.append("同一窗口会话刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
             lines.append("<recent_history>\n\(recent)\n</recent_history>")
         }
         if leadingSeam != nil || trailingSeam != nil {

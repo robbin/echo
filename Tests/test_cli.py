@@ -1,5 +1,7 @@
 """Offline integration checks for the locally built echo-cli. Run swift build --product echo-cli first."""
 
+import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -63,13 +65,46 @@ class CLITests(unittest.TestCase):
         self.assertEqual(self.invoke("polish", "--translate", "--unknown", "好").returncode, 2)
         self.assertEqual(self.invoke("polish", "--translate", "--app").returncode, 2)
 
-    def invoke_local_translation(self, status, payload, *args):
+    def invoke_local_llm(self, status, payload, *args):
         requests = []
         response = json.dumps(payload).encode()
 
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                # Minimal loopback ASR: one unfragmented text frame per protocol event.
+                self.connection.settimeout(5)
+                key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                self.protocol_version = "HTTP/1.1"
+                self.send_response(101)
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Upgrade", "websocket")
+                self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
+                self.end_headers()
+
+                def send(event, **fields):
+                    data = json.dumps({"type": event, **fields}).encode()
+                    self.wfile.write(bytes([0x81, len(data)]) + data)
+
+                send("session.created")
+                while True:
+                    header = self.rfile.read(2)
+                    if not header or header[0] != 0x81:
+                        return
+                    size = header[1] & 127
+                    if size == 126:
+                        size = int.from_bytes(self.rfile.read(2), "big")
+                    mask = self.rfile.read(4)
+                    data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+                    event = json.loads(data)["type"]
+                    if event == "session.update":
+                        send("session.updated")
+                    elif event == "session.finish":
+                        send("conversation.item.input_audio_transcription.completed", transcript="sample speech")
+                        send("session.finished")
+                        return
 
             def do_POST(self):
                 requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -82,10 +117,11 @@ class CLITests(unittest.TestCase):
         with HTTPServer(("127.0.0.1", 0), Fixture) as server:
             self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
             self.config["llm"] = {"apiKey": "local-fixture", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1"}
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            self.config["asr"] = {"endpoint": f"ws://127.0.0.1:{server.server_port}/asr"}
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             try:
-                result = self.invoke("polish", "--translate", *args)
+                result = self.invoke(*args)
             finally:
                 server.shutdown()
                 thread.join()
@@ -93,7 +129,7 @@ class CLITests(unittest.TestCase):
 
     def test_polish_translate_one_character_uses_one_local_request(self):
         payload = {"choices": [{"message": {"content": "OK."}, "finish_reason": "stop"}]}
-        result, requests = self.invoke_local_translation(200, payload, "--app", "Echo", "好")
+        result, requests = self.invoke_local_llm(200, payload, "polish", "--translate", "--app", "Echo", "好")
         self.assertEqual(result.returncode, 0)
         self.assertIn("OK.", result.stdout)
         self.assertNotIn("local-fixture", result.stdout + result.stderr)
@@ -103,9 +139,50 @@ class CLITests(unittest.TestCase):
         self.assertIn("Active app context: Echo", user["content"])
         self.assertIn("<transcript>\n好\n</transcript>", user["content"])
 
+    def test_polish_app_cannot_inject_titles_or_fences(self):
+        payload = {"choices": [{"message": {"content": "OK."}}]}
+        for flags in [(), ("--translate",)]:
+            for name, expected in [("Echo - Hidden - Other", "Echo"), (" - Hidden", None),
+                                   ("Echo\nHidden", None), ("Echo<recent_history>Hidden", None),
+                                   ("X" * 65, None)]:
+                with self.subTest(flags=flags, name=name):
+                    result, requests = self.invoke_local_llm(200, payload, "polish", *flags, "--app", name, "sample speech")
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(len(requests), 1)
+                    body = json.dumps(requests[0], ensure_ascii=False)
+                    for forbidden in ["Hidden", "Other", "<recent_history>", "X" * 65]:
+                        self.assertNotIn(forbidden, body)
+                    prefix = "Active app context: " if flags else "当前输入场景（前台应用）："
+                    user = requests[0]["messages"][1]["content"]
+                    if expected:
+                        self.assertTrue(user.startswith(prefix + expected + "\n"))
+                    else:
+                        self.assertNotIn(prefix, user)
+
+    def test_saved_replays_never_share_recent_history(self):
+        sample = self.root / "sample.pcm"
+        sample.write_bytes(bytes(3200))
+        history = self.config_dir / "history/entries.jsonl"
+        for i, flags in enumerate([("--save-history",), ("--save-history",), ()]):
+            payload = {"choices": [{"message": {"content": f"FixtureDraft{i}"}}]}
+            result, requests = self.invoke_local_llm(200, payload, "replay", "--fast", *flags, sample)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(requests), 1)
+            body = json.dumps(requests[0])
+            self.assertNotIn("<recent_history>", body)
+            self.assertNotIn("FixtureDraft", body)
+            self.assertIn(f"FixtureDraft{i}", result.stdout)
+            rows = [json.loads(line) for line in history.read_text().splitlines()]
+            self.assertEqual(len(rows), min(2, i + 1))
+            for row in rows:
+                self.assertEqual(row["activeApp"], "echo-cli")
+                self.assertTrue(row["activeAppIsBaseName"])
+                self.assertTrue(row["disableRecentHistory"])
+                self.assertNotIn("asrWarning", row)
+
     def test_translate_single_h_redacts_http_400_url_before_masking(self):
         payload = {"error": {"message": "invalid https://alice:private@api.invalid/v1?marker=xyz#frag local-fixture"}}
-        result, requests = self.invoke_local_translation(400, payload, "h")
+        result, requests = self.invoke_local_llm(400, payload, "polish", "--translate", "h")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(len(requests), 1)
         self.assertIn("<transcript>\nh\n</transcript>", requests[0]["messages"][1]["content"])
