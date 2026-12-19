@@ -7,6 +7,7 @@ public enum PolishError: Error, LocalizedError {
     case httpError(statusCode: Int, body: String)
     case serviceError(String)
     case incompleteResponse
+    case contextLeak
     case emptyResponse
 
     public var errorDescription: String? {
@@ -23,6 +24,8 @@ public enum PolishError: Error, LocalizedError {
             return "LLM 接口报错：\(summary)"
         case .incompleteResponse:
             return "LLM 处理结果被截断或拦截"
+        case .contextLeak:
+            return "检测到疑似上下文重复，已丢弃模型输出"
         case .emptyResponse:
             return "LLM 接口未返回有效文本"
         }
@@ -536,40 +539,42 @@ private actor ChunkProgressTracker {
     private var generatedChars = 0
     private let totalSourceChars: Int
     private let chunkCount: Int
-    private var buffers: [String]
+    private var counts: [Int]
     private var completedSet: Set<Int> = []
     private let onProgress: (@Sendable (PolishProgress) -> Void)?
 
     init(totalSourceChars: Int, chunkCount: Int, onProgress: (@Sendable (PolishProgress) -> Void)?) {
         self.totalSourceChars = totalSourceChars
         self.chunkCount = chunkCount
-        self.buffers = Array(repeating: "", count: chunkCount)
+        self.counts = Array(repeating: 0, count: chunkCount)
         self.onProgress = onProgress
     }
 
-    func append(_ piece: String, forChunk index: Int) {
-        guard !piece.isEmpty, !Task.isCancelled else { return }
-        buffers[index] += piece
-        publish(preferredChunk: index)
-    }
-
-    func markCompleted(chunk index: Int, finalText: String) {
+    // The attempt owns the only response buffer. Never publish unverified text.
+    func update(chunk index: Int, count: Int) {
         guard !Task.isCancelled else { return }
-        buffers[index] = finalText
-        completedSet.insert(index)
-        publish(preferredChunk: index)
+        counts[index] = count
+        publish()
     }
 
-    // Serialize mutation and callback together. Stripping tags or whitespace can shrink a final chunk.
-    private func publish(preferredChunk: Int) {
-        generatedChars = max(generatedChars, buffers.reduce(0) { $0 + $1.count })
-        let preview = buffers[preferredChunk].isEmpty
-            ? (buffers.last(where: { !$0.isEmpty }) ?? "")
-            : buffers[preferredChunk]
+    func reset(chunk index: Int) {
+        counts[index] = 0
+    }
+
+    func markCompleted(chunk index: Int, count: Int) {
+        guard !Task.isCancelled else { return }
+        counts[index] = count
+        completedSet.insert(index)
+        publish()
+    }
+
+    // Replacing an attempt or stripping tags may shrink a count. Keep the high-water mark.
+    private func publish() {
+        generatedChars = max(generatedChars, counts.reduce(0, +))
         onProgress?(PolishProgress(
             generatedChars: generatedChars,
             totalSourceChars: totalSourceChars,
-            previewText: preview,
+            previewText: "",
             chunkCount: chunkCount,
             completedChunks: completedSet.count
         ))
@@ -799,14 +804,39 @@ public final class OpenAICompatiblePolisher: Sendable {
         tracker: ChunkProgressTracker
     ) async throws -> String {
         try Task.checkCancellation()
+        let detector = ContextLeakDetector(chunk: chunk, recentHistory: recentHistory)
+        var retry = false
+        while true {
+            try Task.checkCancellation()
+            let cleaned = try await requestChunk(
+                chunk, url: url, apiKey: apiKey, activeApp: activeApp, recentHistory: recentHistory,
+                mode: mode, tracker: tracker, withoutContext: retry
+            )
+            try Task.checkCancellation()
+            // Both attempts are checked against the same original references.
+            if !detector.detectsLeak(in: cleaned) {
+                await tracker.markCompleted(chunk: chunk.index, count: cleaned.count)
+                return cleaned
+            }
+            try Task.checkCancellation()
+            guard !retry else { throw PolishError.contextLeak }
+            retry = true
+            await tracker.reset(chunk: chunk.index)
+        }
+    }
 
+    private func requestChunk(
+        _ chunk: TranscriptChunk, url: URL, apiKey: String,
+        activeApp: String?, recentHistory: String?, mode: OutputMode,
+        tracker: ChunkProgressTracker, withoutContext: Bool
+    ) async throws -> String {
         let body = Self.buildRequestBody(
             config: config,
             vocab: vocab,
             rawTranscript: chunk.text,
-            activeApp: activeApp,
-            precedingContext: chunk.precedingContext,
-            recentHistory: recentHistory,
+            activeApp: withoutContext ? nil : activeApp,
+            precedingContext: withoutContext ? nil : chunk.precedingContext,
+            recentHistory: withoutContext ? nil : recentHistory,
             leadingSeam: chunk.leadingSeam,
             trailingSeam: chunk.trailingSeam,
             mode: mode
@@ -820,6 +850,7 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
+        try Task.checkCancellation()
         let response = try await transport.stream(for: request)
         defer { response.cancel() }
         try Task.checkCancellation()
@@ -831,9 +862,10 @@ public final class OpenAICompatiblePolisher: Sendable {
                 if errorBody.count == 4096 { break }
             }
             try Task.checkCancellation()
+            // Even a stripped retry may receive an error echoing the first request.
             let summary = ErrorSanitizer.httpSummary(
                 String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text,
-                hasPrivateContext: activeApp != nil || recentHistory != nil || chunk.precedingContext != nil
+                hasPrivateContext: withoutContext || activeApp != nil || recentHistory != nil || chunk.precedingContext != nil
             )
             throw PolishError.httpError(statusCode: response.statusCode, body: summary)
         }
@@ -842,7 +874,7 @@ public final class OpenAICompatiblePolisher: Sendable {
         if response.contentType.lowercased().contains("text/event-stream") {
             try await consumeSSE(response.chunks) { piece in
                 collected += piece
-                await tracker.append(piece, forChunk: chunk.index)
+                await tracker.update(chunk: chunk.index, count: collected.count)
             }
         } else {
             var fullData = Data()
@@ -854,7 +886,7 @@ public final class OpenAICompatiblePolisher: Sendable {
                let message = first["message"] as? [String: Any],
                let content = message["content"] as? String {
                 collected = content
-                await tracker.append(content, forChunk: chunk.index)
+                await tracker.update(chunk: chunk.index, count: collected.count)
             }
         }
 
@@ -865,7 +897,6 @@ public final class OpenAICompatiblePolisher: Sendable {
             throw PolishError.emptyResponse
         }
 
-        await tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
         return cleaned
     }
 

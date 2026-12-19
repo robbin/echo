@@ -65,14 +65,14 @@ private struct SeamHTTP: LLMHTTPTransport {
     }
 }
 
-private final class ProgressLog: @unchecked Sendable {
+final class ProgressLog: @unchecked Sendable {
     private let lock = NSLock()
     private var values: [PolishProgress] = []
     var snapshots: [PolishProgress] { lock.withLock { values } }
     func append(_ value: PolishProgress) { lock.withLock { values.append(value) } }
 }
 
-private final class ControlledHTTP: LLMHTTPTransport, @unchecked Sendable {
+final class ControlledHTTP: LLMHTTPTransport, @unchecked Sendable {
     typealias Stream = AsyncThrowingStream<Data, Error>
     private let lock = NSLock()
     private var pending: [String: Stream.Continuation] = [:]
@@ -103,17 +103,19 @@ private final class ControlledHTTP: LLMHTTPTransport, @unchecked Sendable {
         }
     }
 
+    func continuation(for id: String) -> Stream.Continuation? {
+        lock.withLock { pending[id] }
+    }
+
     func complete(_ id: String, reply: String? = nil) {
         let text = reply ?? "\(id)整理"
         let response = #"data: {"choices":[{"delta":{"content":"  <transcript>\#(text)</transcript>  "}}]}"#
         // Leave the connection open: [DONE] must stop consumption and close the reader itself.
-        let stream = lock.withLock { pending[id] }
-        stream?.yield(Data((response + "\r\ndata: [DONE]\n").utf8))
+        continuation(for: id)?.yield(Data((response + "\r\ndata: [DONE]\n").utf8))
     }
 
     func fail(_ id: String) {
-        let stream = lock.withLock { pending[id] }
-        stream?.finish(throwing: URLError(.networkConnectionLost))
+        continuation(for: id)?.finish(throwing: URLError(.networkConnectionLost))
     }
 
     static let source = ["甲", "乙", "丙", "丁"].map { String(repeating: $0, count: 199) + "。" }.joined()
@@ -602,8 +604,9 @@ extension TestRunner {
                     throw TestFailure(description: "accepted a partial result after transport failure")
                 } catch let error as URLError {
                     try expect(error.code == .networkConnectionLost, "unexpected transport error")
-                    try expect(log.snapshots.last?.previewText == "半句" && log.snapshots.last?.completedChunks == 0,
-                               "interrupted stream should only publish a partial preview")
+                    try expect(log.snapshots.last?.generatedChars == 2 &&
+                               log.snapshots.allSatisfy { $0.previewText.isEmpty && $0.completedChunks == 0 },
+                               "interrupted stream exposed a draft or marked it complete")
                 }
             }
         }
@@ -930,6 +933,50 @@ extension TestRunner {
             for (a, b) in zip(progress, progress.dropFirst()) {
                 try expect(b.generatedChars >= a.generatedChars && b.completedChunks >= a.completedChunks,
                            "progress regressed after tag cleanup or concurrent completion")
+            }
+        }
+
+        await runTest("leakRetryKeepsConcurrencyModeAndSeamsWithinOriginalWorker") {
+            for mode in [OutputMode.polish, .translateToEnglish] {
+                let http = ControlledHTTP()
+                let log = ProgressLog()
+                let source = LeakFixture.source + String(repeating: "丙", count: 199) + "。"
+                let task = Task {
+                    try await http.polisher().polish(rawTranscript: source, activeApp: "FixtureApp", mode: mode) {
+                        log.append($0)
+                    }
+                }
+                defer { task.cancel() }
+                try await eventually("first two workers missing") { http.active == ["甲", "乙"] }
+                // This literal occurs in the full source but not in chunk 乙.
+                http.complete("乙", reply: LeakFixture.passage + "，")
+                try await eventually("expected an in-place retry, not the next chunk") {
+                    http.count == 3 && http.active == ["甲", "乙"]
+                }
+                try expect(log.snapshots.allSatisfy { $0.completedChunks == 0 && $0.previewText.isEmpty },
+                           "rejected response counted as complete")
+                let second = http.messages.filter { $0.last?["content"]?.contains("<transcript>\n乙") == true }
+                try expect(second.count == 2 && second[0].first == second[1].first, "wrong logical chunk retried")
+                let first = second[0].last?["content"] ?? ""
+                let retry = second[1].last?["content"] ?? ""
+                let expected = PromptBuilder.userPrompt(rawTranscript: LeakFixture.second, activeApp: nil,
+                                                        leadingSeam: .continuation, trailingSeam: .sentence, mode: mode)
+                try expect(first.contains("FixtureApp") && first.contains("<context>") && first.contains(LeakFixture.passage)
+                           && retry == expected, "missing initial reference or unsafe retry prompt")
+                http.complete("乙", reply: "next")
+                try await eventually("retry did not release its slot") { http.active == ["甲", "丙"] }
+                http.complete("丙", reply: "Last.")
+                http.complete("甲", reply: "First,")
+                let result = try await task.value
+                try expect(http.count == 4 && http.maximum == 2 && http.active.isEmpty && result.chunkCount == 3 &&
+                           result.text == "First, next\n\nLast.", "wrong concurrency, ordering or seam")
+                let snapshots = log.snapshots
+                try expect(snapshots.last?.completedChunks == 3 && snapshots.allSatisfy { $0.previewText.isEmpty },
+                           "bad concurrent completion or preview")
+                for (a, b) in zip(snapshots, snapshots.dropFirst()) {
+                    try expect(a.generatedChars <= b.generatedChars && a.completedChunks <= b.completedChunks,
+                               "retry regressed concurrent progress")
+                }
             }
         }
 

@@ -50,10 +50,12 @@ private actor RequestLog: LLMHTTPTransport {
         bodies.append(String(decoding: body, as: UTF8.self))
         return try await FixedHTTP(body: #"{"choices":[{"message":{"content":"FixtureDraft"}}]}"#).stream(for: request)
     }
+}
 
-    nonisolated func pipeline(_ fixture: RecordingFixture, store: HistoryStore? = nil) -> RecordingPipeline {
+private extension LLMHTTPTransport {
+    func pipeline(_ fixture: RecordingFixture, store: HistoryStore? = nil, asr: TestASR = TestASR()) -> RecordingPipeline {
         RecordingPipeline(config: fixture.config, historyStore: store ?? fixture.store,
-                          asrFactory: { _, _, _, _ in TestASR() },
+                          asrFactory: { _, _, _, _ in asr },
                           polisherFactory: { [self] config, vocab in
             let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: self)
             return { raw, app, history, mode, progress in
@@ -412,8 +414,100 @@ extension TestRunner {
         }
     }
 
+    private func contextLeakPipelineTests() async {
+        func fixture() throws -> RecordingFixture {
+            var f = try RecordingFixture(root, keep: 1, translationReady: true)
+            f.config.llm.chunkPolishThresholdChars = 200
+            f.config.llm.chunkTargetChars = 200
+            f.config.llm.maxConcurrentChunks = 1
+            return f
+        }
+
+        func rejected() throws -> ScriptedHTTP {
+            try ScriptedHTTP([.reply("FirstDraft"), .reply(LeakFixture.passage + "PrivateAttempt", sse: true),
+                              .reply(LeakFixture.passage + "PrivateRetry")])
+        }
+
+        await runTest("contextLeakFailureProtectsPendingAudioAndObeysFallbackMode") {
+            for (mode, fallback) in [(OutputMode.polish, true), (.polish, false), (.translateToEnglish, true)] {
+                var f = try fixture()
+                f.config.fallbackToRawOnPolishError = fallback
+                let http = try rejected()
+                let pipe = http.pipeline(f, asr: TestASR(text: LeakFixture.source))
+                try await f.record(pipe, mode: mode)
+                if mode == .polish && fallback {
+                    let result = try await pipe.finishAndPolish(outputMode: mode)
+                    try expect(result?.usedRawFallback == true && result?.textToOutput == LeakFixture.source &&
+                               result?.chunkCount == 2, "expected only an explicit raw fallback")
+                } else {
+                    let error = try await expectedFailure { try await pipe.finishAndPolish(outputMode: mode) }
+                    guard case PolishError.contextLeak = error else { throw TestFailure(description: "wrong failure") }
+                }
+                let entry = try f.diskEntry()
+                let requests = await http.messages
+                try expect(requests.count == 3 && entry.status == .polishFailed && entry.outputMode == mode &&
+                           entry.rawText == LeakFixture.source && entry.polishedText == nil && entry.polishLatencyMs == nil,
+                           "leak treated as a successful draft or retried too many times")
+                try expect(entry.errorMessage == PolishError.contextLeak.localizedDescription &&
+                           entry.errorMessage?.contains(LeakFixture.passage) == false, "unsafe error description")
+                let disk = try String(contentsOf: f.file, encoding: .utf8)
+                for marker in ["FirstDraft", "PrivateAttempt", "PrivateRetry"] {
+                    try expect(!disk.contains(marker), "discarded model output persisted")
+                }
+                try f.verifyAudio(entry)
+            }
+        }
+
+        await runTest("contextLeakManualRetryPreservesEarlierSuccessfulDraft") {
+            let f = try fixture()
+            let recording = f.pipeline(asr: TestASR(text: LeakFixture.source)) { _, _, _, _, _ in
+                PolishResult(text: "原有成功稿", latencyMs: 3)
+            }
+            try await f.record(recording)
+            _ = try await recording.finishAndPolish()
+            let entry = try f.diskEntry()
+            let before = try f.snapshot()
+            let http = try rejected()
+            let retry = http.pipeline(f)
+            let error = try await expectedFailure { try await retry.retryPolish(entry: entry) }
+            guard case PolishError.contextLeak = error else { throw TestFailure(description: "lost leak failure") }
+            let requests = await http.messages
+            try expect(try requests.count == 3 && f.snapshot() == before && entry.polishedText == "原有成功稿",
+                       "failed manual retry touched a successful draft or WAV")
+        }
+
+        await runTest("contextLeakCancellationDuringRetryLeavesOnlyRawDraft") {
+            let f = try fixture()
+            let http = ControlledHTTP()
+            let pipe = http.pipeline(f, asr: TestASR(text: LeakFixture.source))
+            try await f.record(pipe)
+            let task = Task { try await pipe.finishAndPolish() }
+            defer { task.cancel() }
+            try await eventually("first chunk not running") { http.active == ["甲"] }
+            http.complete("甲")
+            try await eventually("second chunk not running") { http.active == ["乙"] }
+            http.complete("乙", reply: LeakFixture.passage)
+            try await eventually("missing safe retry") { http.count == 3 && http.active == ["乙"] }
+            guard let retry = http.continuation(for: "乙") else { throw TestFailure(description: "missing retry stream") }
+            let before = try f.snapshot()
+            task.cancel()
+            try await eventually("cancel did not close the retry reader") { http.active.isEmpty }
+            let late = #"data: {"choices":[{"delta":{"content":"LateResult"}}]}"# + "\ndata: [DONE]\n"
+            guard case .terminated = retry.yield(Data(late.utf8)) else {
+                throw TestFailure(description: "cancelled retry still accepted output")
+            }
+            let error = try await expectedFailure { try await task.value }
+            let entry = try f.diskEntry()
+            try expect(error is CancellationError && http.count == 3 && entry.status == .rawSaved &&
+                       entry.polishedText == nil && entry.errorMessage == nil, "cancelled retry committed output")
+            try expect(try f.snapshot() == before, "cancelled retry changed JSONL or WAV")
+            try f.verifyAudio(entry)
+        }
+    }
+
     func recordingPipelineTests() async {
         await translationPipelineTests()
+        await contextLeakPipelineTests()
         await runTest("pipelineLatencyUsesThisRecordingsASRAndLLMCounts") {
             let f = try RecordingFixture(root)
             let latency = RecordingLatency()
