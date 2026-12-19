@@ -56,13 +56,7 @@ private extension LLMHTTPTransport {
     func pipeline(_ fixture: RecordingFixture, store: HistoryStore? = nil, asr: TestASR = TestASR()) -> RecordingPipeline {
         RecordingPipeline(config: fixture.config, historyStore: store ?? fixture.store,
                           asrFactory: { _, _, _, _ in asr },
-                          polisherFactory: { [self] config, vocab in
-            let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: self)
-            return { raw, app, history, mode, progress in
-                try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
-                                          mode: mode, onProgress: progress)
-            }
-        })
+                          polisherFactory: RecordingPipeline.makePolisherFactory(transport: self))
     }
 }
 
@@ -647,6 +641,33 @@ extension TestRunner {
                        "window session leaked to JSONL")
         }
 
+        await runTest("sameTitleWindowsOnlyInjectTheirOwnDrafts") {
+            var f = try RecordingFixture(root, translationReady: true)
+            f.config.llm.minCharsToPolish = 0
+            let a = UUID(), b = UUID()
+            let http = try ScriptedHTTP([.reply("DraftA"), .reply("DraftB"), .reply("NextA"), .reply("NextB")])
+            for token in [a, b, a, b] {
+                let pipe = http.pipeline(f)
+                try await f.record(pipe)
+                let result = try await pipe.finishAndPolish(captureInterrupted: false,
+                                                            startWindow: sampleWindow(windowToken: token),
+                                                            stopWindow: sampleWindow(windowToken: token))
+                try expect(result?.entry.status == .completed, "window fixture fell back")
+            }
+            let requests = await http.messages
+            try expect(requests.count == 4, "unexpected window request count")
+            let disk = try String(contentsOf: f.file, encoding: .utf8)
+            for (index, messages) in requests.enumerated() {
+                let user = messages[1]["content"] ?? ""
+                try expect(user.contains("<recent_history>") == (index >= 2) &&
+                           user.contains("DraftA") == (index == 2) && user.contains("DraftB") == (index == 3) &&
+                           !user.contains("NextA"), "same-title windows shared a draft")
+                for token in [a, b] {
+                    try expect(!user.contains(token.uuidString) && !disk.contains(token.uuidString), "window token escaped")
+                }
+            }
+        }
+
         await runTest("manualRewriteCannotInheritAutomaticWindowBinding") {
             let f = try RecordingFixture(root)
             let window = sampleWindow()
@@ -669,6 +690,71 @@ extension TestRunner {
             try await f.record(next)
             let result = try await next.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
             try expect(result?.entry.status == .completed, "unexpected fallback")
+        }
+
+        await runTest("manualRewriteDisablesHistoryAcrossStores") {
+            var f = try RecordingFixture(root, translationReady: true)
+            f.config.llm.minCharsToPolish = 0
+            let window = sampleWindow()
+            let http = try ScriptedHTTP([.reply("AutomaticDraft"), .reply("ManualDraft"), .reply("NextDraft")])
+            let first = http.pipeline(f)
+            try await f.record(first)
+            _ = try await first.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+
+            let other = HistoryStore(fileURL: f.file, recordingsDir: f.recordings)
+            guard let original = other.recent().first, original.polishedText == "AutomaticDraft",
+                  original.disableRecentHistory != true else { throw TestFailure(description: "invalid automatic draft") }
+            let updated = try await http.pipeline(f, store: other).retryPolish(entry: original)
+            try expect(updated.polishedText == "ManualDraft" && updated.disableRecentHistory == true,
+                       "successful manual rewrite did not persist its history policy")
+            try expect(f.store.recent().first?.polishedText == "AutomaticDraft", "stores did not start with independent caches")
+
+            let next = http.pipeline(f)
+            try await f.record(next)
+            let result = try await next.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+            let reloaded = f.store.recent().first { $0.id == original.id }
+            try expect(result?.entry.polishedText == "NextDraft" && reloaded?.polishedText == "ManualDraft" &&
+                       reloaded?.disableRecentHistory == true, "writer did not merge the other store's update")
+            let requests = await http.messages
+            try expect(requests.count == 3 && requests.allSatisfy {
+                guard let user = $0[1]["content"] else { return false }
+                return !user.contains("<recent_history>") && !user.contains("ManualDraft")
+            }, "a manual rewrite reused another process's live binding")
+        }
+
+        await runTest("legacyHistoryRedactsPartialHTTPTranscriptEchoWithoutSendingLabel") {
+            let f = try RecordingFixture(root, translationReady: true)
+            let row = #"{"id":"old","createdAt":0,"durationSeconds":1,"rawText":"请核对 SAMPLE42 的结果","status":"raw_saved","activeApp":"LegacyTitle"}"#
+            try f.store.upsert(JSONDecoder().decode(HistoryEntry.self, from: Data(row.utf8)))
+            let entry = try f.diskEntry()
+            try expect(entry.activeAppIsBaseName == nil && !entry.hasPolishedText, "expected a legacy draft")
+            let http = ScriptedHTTP([
+                FixedHTTP(status: 400, body: "invalid input: SAMPLE42"),
+                FixedHTTP(status: 400, body: #"{"error":{"message":"invalid input: SAMPLE42"}}"#)
+            ])
+            let pipe = http.pipeline(f)
+            let before = try Data(contentsOf: f.file)
+            let translation = try await expectedFailure { try await pipe.translateEntry(entry) }
+            try expect(try Data(contentsOf: f.file) == before, "temporary translation modified history")
+            let retry = try await expectedFailure { try await pipe.retryPolish(entry: entry) }
+            for error in [translation, retry] {
+                guard case PolishError.httpError(400, let summary) = error else {
+                    throw TestFailure(description: "wrong failure on legacy history action")
+                }
+                try expect(!summary.contains("SAMPLE42") && !error.localizedDescription.contains("SAMPLE42"),
+                           "legacy HTTP error echoed a partial transcript")
+            }
+            let failed = try f.diskEntry()
+            try expect(failed.status == .polishFailed && failed.errorMessage == retry.localizedDescription &&
+                       failed.errorMessage?.contains("SAMPLE42") == false && failed.disableRecentHistory == nil,
+                       "failed retry exposed private content or changed the history policy")
+            let requests = await http.messages
+            try expect(requests.count == 2, "legacy actions did not reach the transport")
+            for (pair, mode) in zip(requests, [OutputMode.translateToEnglish, .polish]) {
+                let expected = PromptBuilder.userPrompt(rawTranscript: entry.rawText, activeApp: nil, mode: mode)
+                try expect(pair[1]["content"] == expected && pair.allSatisfy { $0["content"]?.contains("LegacyTitle") == false },
+                           "redaction must not restore untrusted labels in the request")
+            }
         }
 
         await runTest("legacyLabelsNeverReplayOnRetryRetranslationOrTemporaryTranslation") {

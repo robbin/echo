@@ -152,11 +152,17 @@ public actor RecordingPipeline {
         )
     }
 
-    private static let defaultPolisherFactory: PolisherFactory = { config, vocab in
-        let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab)
-        return { raw, app, history, mode, progress in
-            try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
-                                      mode: mode, onProgress: progress)
+    private static let defaultPolisherFactory = makePolisherFactory(transport: nil)
+
+    // A history-backed transcript is private even if the app label must be omitted.
+    package static func makePolisherFactory(transport: (any LLMHTTPTransport)?) -> PolisherFactory {
+        { config, vocab in
+            let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: transport,
+                                                   strictErrorRedaction: true)
+            return { raw, app, history, mode, progress in
+                try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
+                                          mode: mode, onProgress: progress)
+            }
         }
     }
 
@@ -550,6 +556,8 @@ public actor RecordingPipeline {
         updated.polishedText = result.text
         updated.polishLatencyMs = result.latencyMs
         updated.status = .completed
+        // Another process can still have a window binding for this ID.
+        updated.disableRecentHistory = true
         updated.errorMessage = entry.audioWarning ?? entry.asrWarning
         let saved = try historyStore.commit(updated, replacing: entry)
         try checkWinner(saved, mode: mode)

@@ -586,16 +586,17 @@ public final class OpenAICompatiblePolisher: Sendable {
     private let vocab: Vocab
     private let transport: any LLMHTTPTransport
 
-    public init(config: LLMConfig, vocab: Vocab) {
-        self.config = config
-        self.vocab = vocab
-        self.transport = URLSessionLLMTransport()
+    private let strictErrorRedaction: Bool
+
+    public convenience init(config: LLMConfig, vocab: Vocab) {
+        self.init(config: config, vocab: vocab, transport: nil)
     }
 
-    package init(config: LLMConfig, vocab: Vocab, transport: any LLMHTTPTransport) {
+    package init(config: LLMConfig, vocab: Vocab, transport: (any LLMHTTPTransport)?, strictErrorRedaction: Bool = false) {
         self.config = config
         self.vocab = vocab
-        self.transport = transport
+        self.transport = transport ?? URLSessionLLMTransport()
+        self.strictErrorRedaction = strictErrorRedaction
     }
 
     public static func buildRequestBody(
@@ -865,7 +866,8 @@ public final class OpenAICompatiblePolisher: Sendable {
             // Even a stripped retry may receive an error echoing the first request.
             let summary = ErrorSanitizer.httpSummary(
                 String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text,
-                hasPrivateContext: withoutContext || activeApp != nil || recentHistory != nil || chunk.precedingContext != nil
+                hasPrivateContext: strictErrorRedaction || withoutContext || activeApp != nil ||
+                    recentHistory != nil || chunk.precedingContext != nil
             )
             throw PolishError.httpError(statusCode: response.statusCode, body: summary)
         }

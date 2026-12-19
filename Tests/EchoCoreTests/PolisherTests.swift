@@ -1,9 +1,12 @@
 import EchoCore
 import Foundation
 
+private let fixtureWindowToken = UUID()
+
 func sampleWindow(_ title: String? = "FixtureRoom", pid: pid_t? = 12,
-                  bundle: String? = "test.echo", name: String? = "Echo") -> WindowSnapshot {
-    WindowSnapshot(pid: pid, bundleIdentifier: bundle, appName: name, windowTitle: title)
+                  bundle: String? = "test.echo", name: String? = "Echo",
+                  windowToken: UUID? = fixtureWindowToken) -> WindowSnapshot {
+    WindowSnapshot(pid: pid, bundleIdentifier: bundle, appName: name, windowTitle: title, windowToken: windowToken)
 }
 
 private func recent(_ entries: [HistoryEntry], now: Date, raw: String = "继续",
@@ -469,7 +472,7 @@ extension TestRunner {
             let valid = sampleWindow("  FixtureRoom \n")
             try expect(valid.matchingSession(start: start) != nil, "trimmed title did not match")
             try expect(valid.matchingSession(start: nil) == nil, "late start accepted")
-            for bad in [sampleWindow(nil), sampleWindow(" \t\n"), sampleWindow(" eCHo "), sampleWindow("A\u{0}B"),
+            for bad in [sampleWindow(windowToken: nil), sampleWindow(nil), sampleWindow(" \t\n"), sampleWindow(" eCHo "), sampleWindow("A\u{0}B"),
                         sampleWindow("Test   App", name: "Test App"), sampleWindow("Echo - App", name: "Echo - App"),
                         sampleWindow(name: ""), sampleWindow(name: nil), sampleWindow(pid: nil), sampleWindow(pid: 0),
                         sampleWindow(bundle: nil), sampleWindow(bundle: " "), sampleWindow(String(repeating: "A", count: 1025))] {
@@ -497,7 +500,7 @@ extension TestRunner {
             try expect(context() == nil, "unbound disk history accepted")
             history.remember(id: prior.id, session: session)
             for other in [sampleWindow("Other"), sampleWindow("fixtureroom"), sampleWindow(pid: 13),
-                          sampleWindow(bundle: "test.other"), sampleWindow(nil)] {
+                          sampleWindow(bundle: "test.other"), sampleWindow(windowToken: UUID()), sampleWindow(nil)] {
                 try expect(context(other) == nil, "different session leaked history")
                 try expect(other.matchingSession(start: window) == nil, "endpoint change accepted")
             }

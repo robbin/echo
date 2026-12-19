@@ -8,14 +8,16 @@ package struct WindowSnapshot: Sendable {
         fileprivate let bundleIdentifier: String
         fileprivate let appName: String
         fileprivate let title: String
+        fileprivate let windowToken: UUID
     }
 
     let appName: String?
     private let session: Session?
 
-    package init(pid: pid_t?, bundleIdentifier: String?, appName: String?, windowTitle: String?) {
+    package init(pid: pid_t?, bundleIdentifier: String?, appName: String?, windowTitle: String?, windowToken: UUID?) {
         self.appName = (pid ?? 0) > 0 ? PromptBuilder.appName(appName) : nil
-        guard let pid, let appName, let name = self.appName, let bundleIdentifier, !bundleIdentifier.isEmpty,
+        guard let windowToken, let pid, let appName, let name = self.appName,
+              let bundleIdentifier, !bundleIdentifier.isEmpty,
               bundleIdentifier.utf8.count <= 255,
               bundleIdentifier.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil,
               let title = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -26,7 +28,7 @@ package struct WindowSnapshot: Sendable {
             return
         }
         // Never truncate or case-fold a key: two tabs may differ only at the end.
-        session = Session(pid: pid, bundleIdentifier: bundleIdentifier, appName: name, title: title)
+        session = Session(pid: pid, bundleIdentifier: bundleIdentifier, appName: name, title: title, windowToken: windowToken)
     }
 
     private static func isGenericTitle(_ title: String, appName: String, baseName: String) -> Bool {

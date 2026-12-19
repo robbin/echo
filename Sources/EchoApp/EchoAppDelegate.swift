@@ -445,9 +445,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { self.endSession(session) }
             do {
                 let saved = session.savedFlag
+                let windows = stop.snapshots(start: start)
                 let result = try await pipe.finishAndPolish(
                     outputMode: session.outputMode, captureInterrupted: captureInterrupted,
-                    startWindow: stop.matchingStart(start), stopWindow: stop.snapshot, latency: latency
+                    startWindow: windows.start, stopWindow: windows.stop, latency: latency
                 ) { [weak self] stage in
                     if case .rawSaved = stage { saved.withLock { $0 = true } }
                     Task { @MainActor in

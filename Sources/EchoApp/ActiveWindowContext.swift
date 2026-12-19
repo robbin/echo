@@ -11,8 +11,9 @@ struct ActiveWindowContext {
         let bundleIdentifier: String?
     }
 
+    private let app: FrontApp
     private let window: AXUIElement?
-    let snapshot: WindowSnapshot
+    private let title: String?
 
     @MainActor
     static func currentFrontApp() -> FrontApp {
@@ -20,42 +21,72 @@ struct ActiveWindowContext {
         return FrontApp(name: app?.localizedName, pid: app?.processIdentifier, bundleIdentifier: app?.bundleIdentifier)
     }
 
-    func matchingStart(_ start: ActiveWindowContext?) -> WindowSnapshot? {
-        guard let window, let initial = start?.window, CFEqual(window, initial) else { return nil }
-        return start?.snapshot
+    // Resolve the cross-recording identity at stop, not at start: a recording can
+    // itself outlast the table's lifetime. Never infer window equality from a hash.
+    private static let windowLifetime: TimeInterval = 180
+    @MainActor
+    private static var windows: [(window: AXUIElement, token: UUID, expires: ContinuousClock.Instant)] = []
+
+    @MainActor
+    private static func token(for window: AXUIElement) -> UUID {
+        let now = ContinuousClock.now
+        windows.removeAll { $0.expires <= now }
+        let index = windows.firstIndex { CFEqual($0.window, window) }
+        let token = index.map { windows.remove(at: $0).token } ?? UUID()
+        if windows.count == 20 { windows.removeFirst() }
+        windows.append((window, token, now + .seconds(windowLifetime)))
+        // Release idle AX references too. The closure captures no window or title.
+        DispatchQueue.main.asyncAfter(deadline: .now() + windowLifetime) {
+            windows.removeAll { $0.expires <= ContinuousClock.now }
+        }
+        return token
+    }
+
+    @MainActor
+    func snapshots(start: ActiveWindowContext?) -> (start: WindowSnapshot?, stop: WindowSnapshot) {
+        guard let window, let start, let initial = start.window, CFEqual(window, initial) else {
+            return (nil, snapshot(token: nil))
+        }
+        let token = Self.token(for: window)
+        return (start.snapshot(token: token), snapshot(token: token))
+    }
+
+    private func snapshot(token: UUID?) -> WindowSnapshot {
+        WindowSnapshot(pid: app.pid, bundleIdentifier: app.bundleIdentifier, appName: app.name,
+                       windowTitle: title, windowToken: token)
     }
 
     /// Start IPC immediately, in parallel with mic startup or draining the local WAV.
     static func capture(_ app: FrontApp, readTitle: Bool) -> Task<ActiveWindowContext, Never> {
         let deadline = ContinuousClock.now + .milliseconds(80)
         return Task.detached(priority: .userInitiated) {
-            func sample(window: AXUIElement? = nil, title: String? = nil) -> ActiveWindowContext {
-                ActiveWindowContext(window: window, snapshot: WindowSnapshot(
-                    pid: app.pid, bundleIdentifier: app.bundleIdentifier, appName: app.name, windowTitle: title
-                ))
-            }
+            let unavailable = ActiveWindowContext(app: app, window: nil, title: nil)
             guard readTitle, let pid = app.pid, pid > 0, app.bundleIdentifier != nil,
-                  !Task.isCancelled, AXIsProcessTrusted(), ContinuousClock.now < deadline else { return sample() }
+                  !Task.isCancelled, AXIsProcessTrusted() else { return unavailable }
             let element = AXUIElementCreateApplication(pid)
             // Never substitute the main window when focused-window retrieval fails or times out.
-            guard AXUIElementSetMessagingTimeout(element, 0.08) == .success,
-                  let window = focusedWindow(element), ContinuousClock.now < deadline,
-                  AXUIElementSetMessagingTimeout(window, 0.08) == .success else { return sample() }
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &value) == .success,
-                  let title = value as? String, ContinuousClock.now < deadline,
-                  let focused = focusedWindow(element), CFEqual(focused, window),
-                  ContinuousClock.now < deadline else { return sample() }
+            guard let window = focusedWindow(element, deadline: deadline),
+                  let title = attribute(kAXTitleAttribute, of: window, deadline: deadline) as? String,
+                  let focused = focusedWindow(element, deadline: deadline), CFEqual(focused, window),
+                  ContinuousClock.now < deadline else { return unavailable }
             // CoreAudio teardown can delay MainActor beyond the AX deadline.
-            guard await currentFrontApp() == app, !Task.isCancelled else { return sample() }
-            return sample(window: window, title: title)
+            guard await currentFrontApp() == app, !Task.isCancelled else { return unavailable }
+            return ActiveWindowContext(app: app, window: window, title: title)
         }
     }
 
-    private static func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
+    private static func attribute(_ name: String, of element: AXUIElement, deadline: ContinuousClock.Instant) -> CFTypeRef? {
+        let remaining = deadline - ContinuousClock.now
+        guard !Task.isCancelled, remaining > .zero,
+              AXUIElementSetMessagingTimeout(element, Float(remaining / .seconds(1))) == .success else { return nil }
         var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-        guard status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private static func focusedWindow(_ app: AXUIElement, deadline: ContinuousClock.Instant) -> AXUIElement? {
+        guard let value = attribute(kAXFocusedWindowAttribute, of: app, deadline: deadline),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(value, to: AXUIElement.self)
     }
 }

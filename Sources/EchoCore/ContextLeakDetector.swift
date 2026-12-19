@@ -96,7 +96,8 @@ package struct ContextLeakDetector {
                     let start = characters.count
                     characters.append(contentsOf: token.filter { $0.isLetter || $0.isNumber })
                     let range = start..<characters.count
-                    if token.contains(where: { "/\\_".contains($0) }) || token.contains("::") {
+                    if !token.unicodeScalars.contains(where: { $0.properties.isIdeographic }),
+                       token.contains(where: { "/\\_".contains($0) }) || token.contains("::") {
                         identifiers.append(range)
                     } else if token.contains(where: { $0.isASCII && $0.isLetter }) {
                         words.append(range)

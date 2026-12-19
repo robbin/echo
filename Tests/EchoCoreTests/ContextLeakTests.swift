@@ -88,10 +88,21 @@ extension TestRunner {
             }
             for value in [String(repeating: "1234567890", count: 6), String(repeating: "一二三四五六七八九零", count: 3),
                           "a verylongword followedbyanother and anotherlongword",
-                          "/example/" + passage + "/archive.txt", "test_" + passage,
                           "single_identifier_with_many_very_long_segments_without_spaces",
                           "/example/orange/silver/meadows/gentle/morning/lanterns.txt"] {
                 try expect(!leaks(value, history: value), "numbers, path, identifier or fewer than six words triggered")
+            }
+        }
+
+        await runTest("leakDetectorDoesNotExemptChineseTechnicalProseAsAnIdentifier") {
+            for value in ["/example/" + passage + "/archive.txt", "test_" + passage] {
+                try expect(leaks(value, history: value), "a code delimiter hid an entire Chinese passage")
+            }
+            for token in ["src/main", "user_name", "Type::member"] {
+                let sentence = "请先检查" + token + "对应的配置文件再核对每次构建生成的资源是否完整"
+                let plain = sentence.filter { $0.isLetter || $0.isNumber }
+                try expect(leaks(sentence, history: sentence) && leaks(plain, history: sentence) &&
+                           leaks(sentence, preceding: plain), "Chinese prose was exempted as a code token")
             }
         }
 
