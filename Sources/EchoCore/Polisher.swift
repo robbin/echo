@@ -7,6 +7,7 @@ public enum PolishError: Error, LocalizedError {
     case httpError(statusCode: Int, body: String)
     case serviceError(String)
     case incompleteResponse
+    case contextLeak
     case emptyResponse
 
     public var errorDescription: String? {
@@ -23,6 +24,8 @@ public enum PolishError: Error, LocalizedError {
             return "LLM 接口报错：\(summary)"
         case .incompleteResponse:
             return "LLM 处理结果被截断或拦截"
+        case .contextLeak:
+            return "检测到疑似上下文重复，已丢弃模型输出"
         case .emptyResponse:
             return "LLM 接口未返回有效文本"
         }
@@ -274,87 +277,6 @@ public enum TranscriptChunker {
     }
 }
 
-public enum RecentHistoryContext {
-    /// Extracts compact read-only recent context for short follow-up utterances in the same app.
-    /// Returns `nil` for long utterances (> `maxRawChars`), unknown app, different app, or stale history.
-    public static func build(
-        rawTranscript: String,
-        activeApp: String?,
-        entries: [HistoryEntry],
-        now: Date = Date(),
-        maxRawChars: Int = 120,
-        maxAgeSeconds: TimeInterval = 180,
-        maxItems: Int = 2,
-        maxTotalChars: Int = 200,
-        excludeEntryID: String? = nil,
-        mode: OutputMode = .polish
-    ) -> String? {
-        guard mode == .polish else { return nil }
-        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard maxTotalChars > 0, !trimmed.isEmpty, trimmed.count <= maxRawChars else { return nil }
-        guard let targetApp = baseAppName(from: activeApp) else { return nil }
-
-        var matched: [String] = []
-        for entry in entries {
-            if let excludeEntryID, entry.id == excludeEntryID { continue }
-            let finishedAt = entry.createdAt.addingTimeInterval(max(0, entry.durationSeconds))
-            let age = now.timeIntervalSince(finishedAt)
-            // Allow up to 5 s of clock skew; exclude later recordings when retrying an older entry.
-            if age < -5 { continue }
-            if age > maxAgeSeconds { break }
-
-            guard !entry.hasUnknownOutputMode, (entry.outputMode ?? .polish) == .polish,
-                  entry.disableRecentHistory != true,
-                  entry.isCleanCompletion, let polished = entry.polishedText,
-                  // Older skips copied raw text and recorded nil (automatic) or 0 (retry) latency.
-                  polished != entry.rawText || (entry.polishLatencyMs ?? 0) > 0,
-                  let entryApp = baseAppName(from: entry.activeApp),
-                  entryApp.caseInsensitiveCompare(targetApp) == .orderedSame
-            else {
-                continue
-            }
-
-            let text = polished
-                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            matched.append(text)
-            if matched.count >= max(1, maxItems) {
-                break
-            }
-        }
-
-        guard !matched.isEmpty else { return nil }
-
-        // Present in chronological order (older -> newer) and keep the tail within maxTotalChars.
-        let combined = matched.reversed().joined(separator: "\n")
-        guard combined.count > maxTotalChars else { return combined }
-
-        let suffix = String(combined.suffix(maxTotalChars))
-        for sep in ["\n", "。", "！", "？", "，", ", "] {
-            if let range = suffix.range(of: sep) {
-                let candidate = String(suffix[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if candidate.count >= 40 {
-                    return candidate
-                }
-            }
-        }
-        return suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    public static func baseAppName(from label: String?) -> String? {
-        guard let raw = label?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return nil
-        }
-        if let range = raw.range(of: " - ") {
-            let prefix = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            return prefix.isEmpty ? nil : prefix
-        }
-        return raw
-    }
-}
-
 public enum PromptBuilder {
     /// Fixed prefix system prompt for high Prompt Cache hit rate.
     public static func systemPrompt(vocab: Vocab, mode: OutputMode = .polish) -> String {
@@ -400,36 +322,18 @@ public enum PromptBuilder {
         return sections.joined(separator: "\n\n")
     }
 
-    public static func formatActiveAppContext(
-        appName: String?,
-        windowTitle: String?,
-        maxTitleChars: Int = 80
-    ) -> String? {
-        func normalize(_ raw: String?) -> String {
-            guard let raw else { return "" }
-            return raw
-                .replacingOccurrences(of: #"[\r\n\t]+"#, with: " ", options: .regularExpression)
-                .replacingOccurrences(of: #" {2,}"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        let app = normalize(appName)
-        let title = normalize(windowTitle)
-        guard !app.isEmpty else {
-            return title.isEmpty ? nil : truncate(title, maxChars: maxTitleChars)
-        }
-        guard !title.isEmpty, title.caseInsensitiveCompare(app) != .orderedSame else {
-            return app
-        }
-        let clipped = truncate(title, maxChars: maxTitleChars)
-        return "\(app) - \(clipped)"
-    }
-
-    private static func truncate(_ text: String, maxChars: Int) -> String {
-        let limit = max(8, maxChars)
-        guard text.count > limit else { return text }
-        let prefix = String(text.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(prefix)…"
+    /// Only for an application name supplied by the OS or explicitly by --app.
+    /// Never use this to infer provenance from a legacy history label.
+    package static func appName(_ value: String?) -> String? {
+        guard let value, !value.precomposedStringWithCompatibilityMapping.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+                || $0 == "<" || $0 == ">"
+        }) else { return nil }
+        let spaced = value.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let end = spaced.range(of: " - ")?.lowerBound ?? spaced.endIndex
+        let name = spaced[..<end].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !name.hasPrefix("- "), name.unicodeScalars.count <= 64 else { return nil }
+        return name
     }
 
     public static func userPrompt(
@@ -442,7 +346,7 @@ public enum PromptBuilder {
         mode: OutputMode = .polish
     ) -> String {
         var lines: [String] = []
-        if let app = activeApp?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+        if let app = appName(activeApp) {
             lines.append(mode == .translateToEnglish
                 ? "Active app context: \(app)"
                 : "当前输入场景（前台应用）：\(app)")
@@ -453,7 +357,7 @@ public enum PromptBuilder {
                 : "上文末尾（仅作上下文衔接参考，绝对不要重复输出 <context> 中的任何文字；若本段开头承接上文半句，请自然理顺句首，不要留下残缺主语或省略号）：")
             lines.append("<context>\n\(context)\n</context>")
         } else if mode == .polish, let recent = recentHistory?.trimmingCharacters(in: .whitespacesAndNewlines), !recent.isEmpty {
-            lines.append("同一应用刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
+            lines.append("同一窗口会话刚刚的口述记录（仅供短句同音错字纠偏与专词延续参考，绝对不要重复输出 <recent_history> 中的任何文字）：")
             lines.append("<recent_history>\n\(recent)\n</recent_history>")
         }
         if leadingSeam != nil || trailingSeam != nil {
@@ -635,40 +539,42 @@ private actor ChunkProgressTracker {
     private var generatedChars = 0
     private let totalSourceChars: Int
     private let chunkCount: Int
-    private var buffers: [String]
+    private var counts: [Int]
     private var completedSet: Set<Int> = []
     private let onProgress: (@Sendable (PolishProgress) -> Void)?
 
     init(totalSourceChars: Int, chunkCount: Int, onProgress: (@Sendable (PolishProgress) -> Void)?) {
         self.totalSourceChars = totalSourceChars
         self.chunkCount = chunkCount
-        self.buffers = Array(repeating: "", count: chunkCount)
+        self.counts = Array(repeating: 0, count: chunkCount)
         self.onProgress = onProgress
     }
 
-    func append(_ piece: String, forChunk index: Int) {
-        guard !piece.isEmpty, !Task.isCancelled else { return }
-        buffers[index] += piece
-        publish(preferredChunk: index)
-    }
-
-    func markCompleted(chunk index: Int, finalText: String) {
+    // The attempt owns the only response buffer. Never publish unverified text.
+    func update(chunk index: Int, count: Int) {
         guard !Task.isCancelled else { return }
-        buffers[index] = finalText
-        completedSet.insert(index)
-        publish(preferredChunk: index)
+        counts[index] = count
+        publish()
     }
 
-    // Serialize mutation and callback together. Stripping tags or whitespace can shrink a final chunk.
-    private func publish(preferredChunk: Int) {
-        generatedChars = max(generatedChars, buffers.reduce(0) { $0 + $1.count })
-        let preview = buffers[preferredChunk].isEmpty
-            ? (buffers.last(where: { !$0.isEmpty }) ?? "")
-            : buffers[preferredChunk]
+    func reset(chunk index: Int) {
+        counts[index] = 0
+    }
+
+    func markCompleted(chunk index: Int, count: Int) {
+        guard !Task.isCancelled else { return }
+        counts[index] = count
+        completedSet.insert(index)
+        publish()
+    }
+
+    // Replacing an attempt or stripping tags may shrink a count. Keep the high-water mark.
+    private func publish() {
+        generatedChars = max(generatedChars, counts.reduce(0, +))
         onProgress?(PolishProgress(
             generatedChars: generatedChars,
             totalSourceChars: totalSourceChars,
-            previewText: preview,
+            previewText: "",
             chunkCount: chunkCount,
             completedChunks: completedSet.count
         ))
@@ -680,16 +586,17 @@ public final class OpenAICompatiblePolisher: Sendable {
     private let vocab: Vocab
     private let transport: any LLMHTTPTransport
 
-    public init(config: LLMConfig, vocab: Vocab) {
-        self.config = config
-        self.vocab = vocab
-        self.transport = URLSessionLLMTransport()
+    private let strictErrorRedaction: Bool
+
+    public convenience init(config: LLMConfig, vocab: Vocab) {
+        self.init(config: config, vocab: vocab, transport: nil)
     }
 
-    package init(config: LLMConfig, vocab: Vocab, transport: any LLMHTTPTransport) {
+    package init(config: LLMConfig, vocab: Vocab, transport: (any LLMHTTPTransport)?, strictErrorRedaction: Bool = false) {
         self.config = config
         self.vocab = vocab
-        self.transport = transport
+        self.transport = transport ?? URLSessionLLMTransport()
+        self.strictErrorRedaction = strictErrorRedaction
     }
 
     public static func buildRequestBody(
@@ -898,14 +805,39 @@ public final class OpenAICompatiblePolisher: Sendable {
         tracker: ChunkProgressTracker
     ) async throws -> String {
         try Task.checkCancellation()
+        let detector = ContextLeakDetector(chunk: chunk, recentHistory: recentHistory)
+        var retry = false
+        while true {
+            try Task.checkCancellation()
+            let cleaned = try await requestChunk(
+                chunk, url: url, apiKey: apiKey, activeApp: activeApp, recentHistory: recentHistory,
+                mode: mode, tracker: tracker, withoutContext: retry
+            )
+            try Task.checkCancellation()
+            // Both attempts are checked against the same original references.
+            if !detector.detectsLeak(in: cleaned) {
+                await tracker.markCompleted(chunk: chunk.index, count: cleaned.count)
+                return cleaned
+            }
+            try Task.checkCancellation()
+            guard !retry else { throw PolishError.contextLeak }
+            retry = true
+            await tracker.reset(chunk: chunk.index)
+        }
+    }
 
+    private func requestChunk(
+        _ chunk: TranscriptChunk, url: URL, apiKey: String,
+        activeApp: String?, recentHistory: String?, mode: OutputMode,
+        tracker: ChunkProgressTracker, withoutContext: Bool
+    ) async throws -> String {
         let body = Self.buildRequestBody(
             config: config,
             vocab: vocab,
             rawTranscript: chunk.text,
-            activeApp: activeApp,
-            precedingContext: chunk.precedingContext,
-            recentHistory: recentHistory,
+            activeApp: withoutContext ? nil : activeApp,
+            precedingContext: withoutContext ? nil : chunk.precedingContext,
+            recentHistory: withoutContext ? nil : recentHistory,
             leadingSeam: chunk.leadingSeam,
             trailingSeam: chunk.trailingSeam,
             mode: mode
@@ -919,6 +851,7 @@ public final class OpenAICompatiblePolisher: Sendable {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
 
+        try Task.checkCancellation()
         let response = try await transport.stream(for: request)
         defer { response.cancel() }
         try Task.checkCancellation()
@@ -930,9 +863,11 @@ public final class OpenAICompatiblePolisher: Sendable {
                 if errorBody.count == 4096 { break }
             }
             try Task.checkCancellation()
+            // Even a stripped retry may receive an error echoing the first request.
             let summary = ErrorSanitizer.httpSummary(
                 String(decoding: errorBody, as: UTF8.self), apiKey: apiKey, transcript: chunk.text,
-                hasPrivateContext: activeApp != nil || recentHistory != nil || chunk.precedingContext != nil
+                hasPrivateContext: strictErrorRedaction || withoutContext || activeApp != nil ||
+                    recentHistory != nil || chunk.precedingContext != nil
             )
             throw PolishError.httpError(statusCode: response.statusCode, body: summary)
         }
@@ -941,7 +876,7 @@ public final class OpenAICompatiblePolisher: Sendable {
         if response.contentType.lowercased().contains("text/event-stream") {
             try await consumeSSE(response.chunks) { piece in
                 collected += piece
-                await tracker.append(piece, forChunk: chunk.index)
+                await tracker.update(chunk: chunk.index, count: collected.count)
             }
         } else {
             var fullData = Data()
@@ -953,7 +888,7 @@ public final class OpenAICompatiblePolisher: Sendable {
                let message = first["message"] as? [String: Any],
                let content = message["content"] as? String {
                 collected = content
-                await tracker.append(content, forChunk: chunk.index)
+                await tracker.update(chunk: chunk.index, count: collected.count)
             }
         }
 
@@ -964,7 +899,6 @@ public final class OpenAICompatiblePolisher: Sendable {
             throw PolishError.emptyResponse
         }
 
-        await tracker.markCompleted(chunk: chunk.index, finalText: cleaned)
         return cleaned
     }
 

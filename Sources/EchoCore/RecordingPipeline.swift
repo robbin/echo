@@ -135,7 +135,6 @@ public actor RecordingPipeline {
     private var droppedBytes = 0
     private var currentVocab: Vocab = Vocab()
     private var currentActiveApp: String?
-    private var switchedApp = false
     private var currentEntryID: String = ""
     private var startedAt: Date?
 
@@ -153,11 +152,17 @@ public actor RecordingPipeline {
         )
     }
 
-    private static let defaultPolisherFactory: PolisherFactory = { config, vocab in
-        let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab)
-        return { raw, app, history, mode, progress in
-            try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
-                                      mode: mode, onProgress: progress)
+    private static let defaultPolisherFactory = makePolisherFactory(transport: nil)
+
+    // A history-backed transcript is private even if the app label must be omitted.
+    package static func makePolisherFactory(transport: (any LLMHTTPTransport)?) -> PolisherFactory {
+        { config, vocab in
+            let polisher = OpenAICompatiblePolisher(config: config, vocab: vocab, transport: transport,
+                                                   strictErrorRedaction: true)
+            return { raw, app, history, mode, progress in
+                try await polisher.polish(rawTranscript: raw, activeApp: app, recentHistory: history,
+                                          mode: mode, onProgress: progress)
+            }
         }
     }
 
@@ -186,8 +191,7 @@ public actor RecordingPipeline {
         if outputMode == .translateToEnglish, let error = config.llm.translationReadinessError() { throw error }
         let vocab = Vocab.load(from: config.resolvedVocabURL)
         self.currentVocab = vocab
-        self.currentActiveApp = activeApp
-        switchedApp = false
+        self.currentActiveApp = PromptBuilder.appName(activeApp)
         self.currentEntryID = UUID().uuidString
         self.startedAt = Date()
 
@@ -227,20 +231,6 @@ public actor RecordingPipeline {
         }
     }
 
-    public func updateActiveApp(_ activeApp: String?) {
-        // An in-flight Accessibility lookup can finish after stop or ignore cancellation.
-        guard !switchedApp, audioFeed != nil else { return }
-        currentActiveApp = activeApp
-    }
-
-    package func updateActiveApp(startPID: pid_t?, targetPID: pid_t?, targetName: String?) {
-        guard startPID == nil || startPID != targetPID else { return }
-        switchedApp = true
-        currentActiveApp = targetPID == nil ? nil : PromptBuilder.formatActiveAppContext(
-            appName: targetName, windowTitle: nil
-        )
-    }
-
     public func appendAudio(_ pcmChunk: Data) async {
         guard let writer = activeWAV.current, let feed = audioFeed, !pcmChunk.isEmpty else { return }
         writer.append(pcmChunk)
@@ -277,8 +267,10 @@ public actor RecordingPipeline {
     }
 
     @discardableResult
-    private func persist(_ entry: HistoryEntry, replacing original: HistoryEntry? = nil) throws -> HistoryEntry {
-        do { return try historyStore.commit(entry, replacing: original) }
+    private func persist(
+        _ entry: HistoryEntry, replacing original: HistoryEntry? = nil, recordingSession: WindowSnapshot.Session? = nil
+    ) throws -> HistoryEntry {
+        do { return try historyStore.commit(entry, replacing: original, recordingSession: recordingSession) }
         catch is CancellationError { throw CancellationError() }
         catch { throw PipelineFailure.history(error) }
     }
@@ -296,6 +288,8 @@ public actor RecordingPipeline {
         skipPolish: Bool = false,
         outputMode: OutputMode = .polish,
         captureInterrupted: Bool,
+        startWindow: WindowSnapshot? = nil,
+        stopWindow: WindowSnapshot? = nil,
         latency: RecordingLatency = RecordingLatency(),
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
@@ -313,11 +307,13 @@ public actor RecordingPipeline {
         do { try activeWAV.close(writer) } catch { closeFailure = error }
         let pendingSender = sender
         let cleanup = ASRCleanup()
+        let session = stopWindow?.matchingSession(start: startWindow)
+        let appName = stopWindow == nil ? currentActiveApp : stopWindow?.appName
         var entry = HistoryEntry(
             id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
-            activeApp: currentActiveApp, rawText: "", audioPath: audioPath, outputMode: outputMode
+            activeApp: appName, rawText: "", audioPath: audioPath, outputMode: outputMode
         )
-        if switchedApp { entry.disableRecentHistory = true }
+        if session == nil { entry.disableRecentHistory = true }
         entry.audioWarning = closeFailure?.localizedDescription
         let result: ASRResult
         do {
@@ -399,7 +395,7 @@ public actor RecordingPipeline {
                 guard !skipPolish else { throw PipelineFailure.translationSkipped }
                 polished = try await Self.process(
                     entry, mode: outputMode, llm: config.llm, vocab: currentVocab,
-                    recentHistory: Self.recentHistory(for: entry, in: historyStore),
+                    recentHistory: historyStore.recentContext(for: rawSavedEntry, session: session),
                     polisherFactory: polisherFactory
                 ) { progress in
                     latency.startLLM(chunks: progress.chunkCount)
@@ -423,7 +419,7 @@ public actor RecordingPipeline {
         entry.polishedText = polished.skipped ? nil : polished.text
         entry.polishLatencyMs = polished.skipped ? nil : polished.latencyMs
         entry.status = .completed
-        entry = try persist(entry, replacing: rawSavedEntry)
+        entry = try persist(entry, replacing: rawSavedEntry, recordingSession: session)
         try Self.checkWinner(entry, mode: outputMode)
         return PipelineCompletion(
             entry: entry, textToOutput: entry.preferredText, usedRawFallback: false,
@@ -441,15 +437,6 @@ public actor RecordingPipeline {
         }
     }
 
-    private static func recentHistory(for entry: HistoryEntry, in store: HistoryStore, now: Date = Date()) -> String? {
-        // Matching display names alone cannot establish identity after a PID change.
-        guard entry.effectiveOutputMode == .polish, entry.disableRecentHistory != true else { return nil }
-        return RecentHistoryContext.build(
-            rawTranscript: entry.rawText, activeApp: entry.activeApp, entries: store.recent(limit: 20),
-            now: now, excludeEntryID: entry.id
-        )
-    }
-
     /// The only LLM invocation for recording, retry and read-only translation. No store or WAV access.
     private static func process(
         _ entry: HistoryEntry, mode: OutputMode, llm: LLMConfig, vocab: Vocab, recentHistory: String?,
@@ -463,7 +450,7 @@ public actor RecordingPipeline {
         let polish = polisherFactory(llm, vocab)
         let result: PolishResult
         do {
-            result = try await polish(entry.rawText, entry.activeApp, mode == .polish ? recentHistory : nil, mode, onProgress)
+            result = try await polish(entry.rawText, entry.trustedAppName, mode == .polish ? recentHistory : nil, mode, onProgress)
         } catch {
             try Task.checkCancellation()
             throw error
@@ -550,7 +537,7 @@ public actor RecordingPipeline {
         do {
             result = try await process(
                 entry, mode: mode, llm: llm, vocab: Vocab.load(from: config.resolvedVocabURL),
-                recentHistory: recentHistory(for: entry, in: historyStore, now: entry.createdAt),
+                recentHistory: nil,
                 polisherFactory: polisherFactory, onProgress: onProgress
             )
         } catch {
@@ -569,6 +556,8 @@ public actor RecordingPipeline {
         updated.polishedText = result.text
         updated.polishLatencyMs = result.latencyMs
         updated.status = .completed
+        // Another process can still have a window binding for this ID.
+        updated.disableRecentHistory = true
         updated.errorMessage = entry.audioWarning ?? entry.asrWarning
         let saved = try historyStore.commit(updated, replacing: entry)
         try checkWinner(saved, mode: mode)

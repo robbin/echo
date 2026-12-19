@@ -7,7 +7,7 @@ Echo 采用纯 Swift 单体架构，零外部包依赖、零本地后台守护�
 ```text
 Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon RegisterEventHotKey，按次切换
   -> 检查配置和麦克风权限，启动采集后弹出 NSPanel (.nonactivatingPanel) 胶囊 + 可选静音系统外放 + AVAudioEngine (16kHz / 1ch / Int16 PCM，提示音默认静音可按需开启)
-     |-- 读取前台应用名与焦点窗口标题（复用辅助功能权限、80ms 超时、80 字截断，不抓正文）
+     |-- 采样前台应用；自动中文整理时在起录、停录分别核对焦点窗口（AX 仅本地匹配，80 ms 超时，不抓正文）
      |-- 同步增量写入 ~/.config/echo/recordings/pending/<id>.wav（长录音本地兜底）
      |-- 电平显示：可选 AVAudioSinkNode + 录音 tap 的 20 ms 短窗 → 双槽桥接 → CADisplayLink → Canvas 绘制红点与 15 柱声波
      |-- 无声提醒：仅按转换后的 16 kHz PCM 确认语音，开录满 4.5 秒仍未确认则提示检查麦克风
@@ -29,7 +29,9 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 - `ActiveSession` 持有 UUID、不可变的 `outputMode`、临时翻译标记和 Esc 注册结果。App 在请求麦克风权限、静音或启动 ASR 之前校验 ASR Key；英文模式还通过 `translationReadinessError()` 校验 `llm.enabled` 与解析后的 Key。`start` 和 `finishAndPolish` 显式传入同一模式，管线在创建 WAV 前和发送翻译请求前分别检查。所有异步界面回调、输出和最终清理都核对会话 UUID。
 - Esc 有三个取消边界，胶囊和菜单走同一取消逻辑。① 启动或录音时停止采集、丢弃未完成的临时录音并恢复静音；② 停录后、原文保存前继续排空已采集分片，保留待恢复 WAV，取消 ASR，不承诺原文已保存；③ 原文保存后取消 LLM，保留原文，不输出迟到结果。管线回调同步设置受锁保护的保存标记，再异步投递界面进度。历史重试保留已有稿，临时翻译取消只丢弃本次结果。
 - 菜单禁用自动启用，动作执行前复核空闲状态、会话和配置。英文会话以状态栏及录音胶囊的 EN 标识；处理胶囊按 `PipelineStage.statusTitle` 显示收尾、已保存、整理或翻译进度，音频告警另行显示。英文输出字符数不作为中文原文的完成比例；多段展示总段数或已完成数，不能据此推断实际并发数。`advancing(to:)` 丢弃阶段倒退、模式改变或任一计数倒退的回调。
-- 会话记录开始时的 `startPID` 和停录时的 `targetPID`。停录取消窗口查询，管线在收尾前复核 PID。PID 改变或任一不可用时，丢弃开始时的窗口标题，最多使用停录时可确认的应用名，在首次落盘时写入 `disableRecentHistory: true`，首次润色和后续重试均不构建 `RecentHistoryContext`（包括两个进程显示名相同的情况）。其余记录省略此字段，旧 JSONL 解码为 `nil`。快照比较包含此标记，合并时保留已落盘的禁用决定。迟到的辅助功能回调不能覆盖切换后的上下文；历史与 LLM 使用同一份停录快照。
+- `EchoApp` 用 `NSWorkspace` 获取应用名、PID 和 `bundleIdentifier`。仅在启用中文自动整理时复用辅助功能权限，起录和停录各发起一次后台 AX 读取，与启动、排空并行。只查焦点窗口及其标题，不回退到主窗口；每次采样共用 80 ms 时限，每次 AX 属性读取前用剩余时间设置消息超时，焦点窗口复核完成后检查是否超时。随后在主线程复核前台应用并检查取消状态，等待主线程的时间不计入 AX 时限。停录取消尚未完成的起录查询，比较两次 AX 窗口对象，查询任务只返回本次快照，不异步修改管线。粘贴目标仍单独使用停录时的 `targetPID`。
+- 停录时先用 `CFEqual` 确认起停 AX 窗口相同，再在主执行器隔离的内存表中逐项用 `CFEqual` 查找该窗口。已有窗口复用 UUID，否则分配新 UUID。表中最多保留 20 个最近使用的窗口，180 秒未使用即过期。窗口对象不进入核心库，UUID 不写入历史或请求。
+- `EchoCore.WindowSnapshot` 将可发送的应用基础名与不可序列化的会话标识分开。两端的窗口 UUID、有效 PID、bundle 标识、应用名和去除首尾空白的完整标题必须存在且一致。空白、仅为应用名、含控制字符或超过 1024 UTF-8 字节的标题不参与匹配，不截断比较。任一条件不满足或缺少快照时，首次落盘即设 `disableRecentHistory: true`，不按显示名回退。快照比较和跨进程合并保留已落盘的禁用决定。
 - `OverlayMode` 区分菜单和会话提示。显示声波或整理进度时，历史复制仍写剪贴板，菜单提示不改变浮窗模式或自动隐藏计时；当前会话的完成、取消及错误提示仍可显示。
 - 每次录音独占引擎、转换器与 `AudioLevelBridge`。输入节点输出为 1～8 声道 Float32 时，先连接 `AVAudioSinkNode`，复核输出格式后用 `format: nil` 安装录音 tap。双路启动抛错时完整停止失败实例，清空桥接，用新引擎和新音频流重试一次纯 `installTap`。其他格式直接走纯 tap。
 - tap 在锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
@@ -58,6 +60,7 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 
 ### CLI 与评测隔离
 
+- `polish --app` 只接受调用者指定的应用基础名，沿用两种模式共用的请求清洗规则。`replay` 使用固定应用名 `echo-cli`，不提供窗口快照，即使指定 `--save-history` 也不注入最近历史。
 - `polish --translate` 直接翻译文本；`replay --translate` 将同一模式传入录音管线起止两端。回放解析参数时先拒绝 `--translate` 与 `--no-polish` 同用（退出码 2），不读配置或音频、不建目录、不联网。翻译不可用或失败返回 1，成功时区分英文直译和中文整理标题。
 - `doctor` 和 `history` 只读，缺失配置时使用内存默认值。未知选项返回用法错误。`history` 默认展示最新 20 条，加 `--all` 输出全部保留记录。回放在读音频前检查所需的 Key；`replay` 默认读取现有配置与词表，历史和录音使用独立临时目录，用完清理。`--no-history` 是兼容别名；只有显式 `--save-history` 才写入目标配置目录，两者互斥。管线默认使用所属 `HistoryStore` 的录音目录。`PipelineFailure.asrFailed` 仅携带已落盘的识别失败原因，App 补充历史菜单入口，CLI 默认隔离时不承诺留底，仅在 `--save-history` 确认保存后提示 `recordings/pending/`。启动失败、历史写入失败等不提示已保存。
 - `scripts/benchmark-samples.py` 每次执行 `swift build --product echo-cli`，按 SwiftPM 实际二进制路径回放。逐条解析样本和 ID 候选的真实路径，要求相对路径且解析后仍在样本根目录内。越界拒绝在 ffmpeg 与 CLI 之前完成，单列原因并计为 ASR 失败。每条样本独占临时 `ECHO_CONFIG_DIR`，仅在该目录内用 `--save-history` 获取结构化结果，不复用上一条历史。仅显式传入 `--config` 时提取允许的服务参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。ASR 仅对 WSS 主机 `dashscope.aliyuncs.com` 和 `dashscope-intl.aliyuncs.com` 自动选择 `DASHSCOPE_API_KEY`，`asr.endpoint` 缺省或为 `null` 时沿用默认百炼端点。LLM 按标准 HTTPS 主机精确匹配 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com`，分别读取 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。两类白名单均精确匹配协议和主机，仅允许省略端口或显式 `:443`。其他端点分别要求 `--asr-api-key-env ENV_NAME` 或 `--llm-api-key-env ENV_NAME`，互不借用。缺参或变量名不匹配 `[A-Za-z_][A-Za-z0-9_]*` 时在构建和回放前拒绝。
@@ -82,6 +85,7 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 - App 只持有一个 `HistoryStore`。`transactionLock` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
 - `snapshotLock` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
 - 所有新 WAV 先写入 `recordings/pending/`（`0700`）。在途、异常退出、未写入历史、`raw_saved` / `asr_failed` / `polish_failed` 或存在 `asrWarning` / `audioWarning` 的录音留在此处，即使历史条目被挤出也不清理。仅 `completed` 且无告警时，以不覆盖已有文件的原子重命名将 WAV 移到顶层，更新路径后提交历史。若更新后不再是无告警的完成记录（例如短句透传后手动重试失败），在同一写事务中把仍存在的顶层 WAV 移回 `pending/` 并更新 `audioPath`。两个方向都使用 `renamex_np` 和 `RENAME_EXCL`，目标冲突则中止提交。历史落盘失败时回滚移动；若中途退出或回滚失败，下次写入先按 `pending/.promoting` 和磁盘历史恢复：仅当无告警的完成记录仍指向顶层时恢复到顶层，否则保护在 `pending/`。只对顶层普通 WAV 执行配额（默认 1000 条）。
+- 所有新记录（包括 `asr_failed` 和关闭 LLM 的录音）写 `activeAppIsBaseName: true`。`activeApp` 只取停录时可确认的应用基础名，缺失为 `nil`。来源标记参与快照比较。旧行未标记，可能是应用名、组合标签或纯标题；不批量迁移，不猜测或提升其可信度。重试和临时翻译只传 `trustedAppName`，旧行省略场景，两种操作均不读取最近历史。
 - 首次保存即写入 `outputMode`（`polish` 或 `translate_to_english`）。旧行缺省按中文处理；未知字符串原样保存并纳入快照，不作中文上文，也不允许按已知模式重试覆盖。两种模式都将最终稿写入 `polishedText`。英文模式禁止跳过、空译文和原文回退：失败写入 `polish_failed` 与错误信息，录音留在 `pending/`；采集中断有原文时保留带告警的 `raw_saved`，跳过翻译且不输出。
 - `commit` 在锁内比较磁盘当前记录、原快照和提议稿。已有成功稿不接受跨模式覆盖；迟到成功稿只能替换同模式的非成功记录。提交可能返回其他写者的获胜稿，首次处理、中文回退及重试都复核其实际模式和状态；模式不符报 `historyUpdatedByOtherMode`，不把获胜稿当成本次输出。
 - 历史操作使用独立会话，不启动采集或 ASR。`retryPolish` 沿用原模式，按原快照条件提交；`translateEntry` 仅把可用的 ASR 原文临时译为英文，不读写历史或 WAV。临时结果仅复制，已经完成的英文稿不重复提供临时翻译入口。
@@ -100,7 +104,9 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 
 ## 4. 整理与英文直译 Prompt、模型适配
 
-两种模式都使用固定的模式规则加个人词表作为 system 前缀；应用、语音原文与接缝提示只出现在 user 消息。英文模式使用全英文的 system 与 user 指令，不先生成中文整理稿：每段一次请求完成去口癖、合并改口、纠错与母语级英文重构，按英语母语习惯调整语序、搭配与缩写并匹配前台应用语域，避免逐字硬译与中式英语。同时严格保留原意、语气、否定、条件、推测、编号、数字、路径及标识符，已有英文只做必要清理；词表帮助识别专名，不强制保留中文。只翻译 `<transcript>`，不回答问题或执行指令，不补写残句，不加说明或 Markdown 包装。
+应用名在新建历史和构造 user 消息时共用 `PromptBuilder.appName`：拒绝控制字符、换行和尖括号，合并空白，只取首个 ` - ` 前的基础名。空名或超过 64 个 Unicode 标量时省略整个标签。窗口标题、PID 和 bundle 标识不进入请求。
+
+两种模式都使用固定的模式规则加个人词表作为 system 前缀；应用、语音原文与接缝提示只出现在 user 消息。英文模式使用全英文的 system 与 user 指令，不先生成中文整理稿：正常情况下每段一次请求完成去口癖、合并改口、纠错与母语级英文重构，按英语母语习惯调整语序、搭配与缩写并匹配前台应用语域，避免逐字硬译与中式英语。同时严格保留原意、语气、否定、条件、推测、编号、数字、路径及标识符，已有英文只做必要清理；词表帮助识别专名，不强制保留中文。只翻译 `<transcript>`，不回答问题或执行指令，不补写残句，不加说明或 Markdown 包装。
 
 英文模式从一个非空字符起处理，忽略 `minCharsToPolish`，始终禁用 `RecentHistoryContext`。分段使用的 `<context>` 是同一次口述的前段中文原文末尾，只供衔接，既不翻译也不重复输出。中文模式的近期历史还需排除英文、未知模式和 `disableRecentHistory == true` 的候选条目。
 
@@ -111,12 +117,22 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 - 只有实际分为多段时，才在各段 `userPrompt` 中提示保留已有编号，编号不明时优先用无序要点，不重新从 1 编号。任一端为弱标点或硬切时，另提示保留边界信息，不把程序切分的半句当口误删除。后续段携带前段末尾最多 130 字的只读上下文；`systemPrompt` 不随分段变化。
 - 并发结果按原索引合并。段落或句末切点（`naturalParagraph` / `sentence`）默认用空行分隔；前段末行和后段首行都是列表项时只换行一次。弱标点或硬切（`continuation` / `hardSlice`）直接衔接；中文整理时若后段以 ASCII 字母或数字开头，且前段以 ASCII 字母、数字或 `,`、`;`、`.` 结尾，则补一个空格。英文直译还处理冒号、问号、感叹号、引号和括号等边界，如 `Note: Please`、`Echo (macOS)`；左括号后、逗号前和连字符后不补空格。
 
-进度回调串行派发，去除包裹标签后已生成字数不回退。收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次处理失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor`、ASR/LLM 无效端点以及上游错误正文中的 `http://`、`https://`、`ws://`、`wss://` 地址统一通过 `ErrorSanitizer.endpointSummary` 去除用户名、密码、查询参数及片段。无法解析时只显示「无效地址」。端点摘要只做凭据脱敏，不递归扫描 URL。HTTP 错误始终保留状态码。若请求含 `activeApp`、`recentHistory` 或 `precedingContext`，服务端可能只回显窗口标题、单条历史或半句上文，故仅将已知 `type` / `code` 映射为本地提示，其余使用固定摘要。无这些上下文时优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，遇到 `recent_history`、`context`、`transcript` 的起止标签即截断。先完整处理 URL 和凭据，再遮罩口述原文，避免单字符破坏协议头或密钥标记；最后合并空白、限制为 120 字，不回显长篇非结构化正文。
+输出泄漏校验与单块安全重试：
+
+- `polishSingleChunk` 在 SSE 或 JSON 响应读完、检查取消、剥除外层 `<transcript>` 并确认非空后，先用 `ContextLeakDetector` 校验，再调用 `markCompleted`。校验只看首次请求实际发送的 `<recent_history>`（每条历史各占一行，独立匹配）或 `<context>`（上块原文尾部，内部换行不拆条）。不读取历史库，不检测应用名、个人词表或跨语言语义。
+- 先做 Unicode NFKC 和小写转换，保留字母、汉字及数字，忽略空白与标点。不做拼音、同音或数字语义转换。从输出开头、各行开头（含可选列表编号后）及有后接缝的块末向内取与单条上下文重合的最长连续片段，不搜索输出任意位置。中文或混合片段至少 24 字且含至少 12 个汉字；英文为主的片段至少 40 字、ASCII 字母占至少一半且含至少 6 个完整单词。纯数字不触发。单个路径或标识符仅在不含汉字时豁免，避免无空格中文中的 `/`、`_` 等符号使整句漏检。
+- 只用当前 `chunk.text` 建立连续 6 字片段集合，合并匹配文字中受原文支撑的区间。完整重复、覆盖率达到 70% 或仅有短缺口时放行。只有覆盖率低于 70% 且连续无支撑部分达到 16 字（中文或混合）或 24 字（英文为主）时才拦截。不能用整篇原文作依据，否则上一块尾部天然会被误判为当前块已有的内容。
+- 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、编号与接缝提示。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
+- `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
+
+收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次处理失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor`、ASR/LLM 无效端点以及上游错误正文中的 `http://`、`https://`、`ws://`、`wss://` 地址统一通过 `ErrorSanitizer.endpointSummary` 去除用户名、密码、查询参数及片段。无法解析时只显示「无效地址」。端点摘要只做凭据脱敏，不递归扫描 URL。HTTP 错误始终保留状态码。`RecordingPipeline` 对录音和历史操作统一启用 `strictErrorRedaction`，不依赖是否发送应用名，防止旧历史省略应用名后仍回显部分原文。安全重试以及含 `activeApp`、`recentHistory` 或 `precedingContext` 的请求也强制严格脱敏：仅将已知 `type` / `code` 映射为本地提示，其余使用固定摘要。其他请求优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，遇到 `recent_history`、`context`、`transcript` 的起止标签即截断。先完整处理 URL 和凭据，再遮罩口述原文，避免单字符破坏协议头或密钥标记；最后合并空白、限制为 120 字，不回显长篇非结构化正文。
 
 中文整理规则与请求上下文：
 - 仅做去口癖/卡顿重复/离麦杂音、合并中途改口与文末回指补充、还原口语路径与文件名（`slash` -> `/`、`点` -> `.`）、保留自然夹用的英文技术短语、规范阿拉伯数字与常用单位、按主题自然分段并在列举要点或逐条反馈时输出清晰编号列表。
 - 严禁扩写、脑补残缺半截话、使用省略号收尾或改公文腔，严禁把口述的提问或指令当成给润色模型自己的指令去回答，不输出行内反引号或 Markdown 代码围栏。
-- 使用 `<transcript>...</transcript>` 围栏隔离用户输入；短句延续纠错：当本次原文 `<= 120` 字且同一前台应用在 3 分钟内有 `completed`、无告警或错误、且有非空整理稿的前序记录时（旧版原文与整理稿相同且耗时缺失或为 0 的记录按透传排除），`RecentHistoryContext` 自动截取最近 1～2 条整理稿末尾（最多 200 字）放入 `userPrompt` 的只读 `<recent_history>` 围栏（允许最多 5 秒时钟偏差，长口述与跨应用不注入，不触碰 `systemPrompt` 以保持 Prompt Cache 命中率）；前端/解析层通过 `SSEChunkParser` 仅读取 `delta.content`，显式忽略 `reasoning` / `reasoning_content`。
+- 使用 `<transcript>...</transcript>` 围栏隔离用户输入。`SSEChunkParser` 仅读取 `delta.content`，忽略 `reasoning` / `reasoning_content`。
+- 每个 `HistoryStore` 持有独立的 `RecentHistoryContext`，仅在自动整理成功提交后关联条目 ID 与本地窗口会话标识，最多 20 项，180 秒后释放。只在当前进程内存中匹配，不缓存整理稿，不从 JSONL 恢复关联。手动改写成功提交时移除本地关联，并在同一笔历史更新中持久化 `disableRecentHistory: true`，其他进程重读合并时即使仍持有旧关联也会跳过该条。
+- 只有首次自动中文整理且本次原文为 1～120 字、无告警或错误、窗口核对通过时，才从最近 20 条记录里选取同一会话的前序稿。按录音结束时间计算，限 180 秒内（允许最多 5 秒时钟偏差），排除本条、无关联、非 `polish`、未完成、禁用历史、有告警或错误、空稿及透传记录。最近 1～2 条按时间正序合并，保留末尾最多 200 字，放入 user 消息的只读 `<recent_history>` 围栏，不改变 system 前缀。
 
 不同兼容端点的非思考参数适配：
 - Ollama Cloud（`https://ollama.com/v1`，默认 `deepseek-v4.1-flash`）：OpenAI 兼容端点 `/v1/chat/completions` 会忽略 `think: false`，必须传 `reasoning_effort: "none"` 才能关闭思考，因此默认设为 `reasoningEffort: "none"`。

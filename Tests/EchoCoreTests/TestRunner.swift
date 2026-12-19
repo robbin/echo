@@ -89,6 +89,7 @@ final class TestRunner {
         await audioAndHistoryTests()
         await waveformMeterTests()
         await polisherTests()
+        await contextLeakTests()
         await realtimeASRTests()
         await latencyLogTests()
         await recordingPipelineTests()

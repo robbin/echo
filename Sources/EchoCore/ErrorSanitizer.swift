@@ -28,7 +28,7 @@ package enum ErrorSanitizer {
 
     private static let fallback = "上游服务未提供可显示的错误摘要"
 
-    // In-band errors can echo the entire prompt, including window titles and history.
+    // In-band errors can echo the entire prompt, including the app name and history.
     // Keep only known diagnostic labels, never arbitrary messages or provider-specific codes.
     static func llmErrorSummary(_ error: Any) -> String {
         let fields = error as? [String: Any]
@@ -50,7 +50,7 @@ package enum ErrorSanitizer {
         let summary: String
         if let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
             let fields = json["error"] as? [String: Any] ?? json
-            // A provider may quote just one history line, a title without its app, or part of a chunk.
+            // A provider may quote just one history line, an app name, or part of a chunk.
             // Substring replacement cannot reliably remove these, so only return local labels.
             if hasPrivateContext { return llmErrorSummary(fields) }
             summary = ["type", "code", "message"].compactMap { key -> String? in

@@ -11,7 +11,14 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let createdAt: Date
     public var durationSeconds: Double
-    public var activeApp: String?
+    /// Missing provenance means the legacy label could be a bare window title.
+    public let activeApp: String?
+    public let activeAppIsBaseName: Bool?
+
+    package var trustedAppName: String? {
+        activeAppIsBaseName == true ? PromptBuilder.appName(activeApp) : nil
+    }
+
     public var rawText: String
     public var polishedText: String?
     public var audioPath: String?
@@ -28,7 +35,7 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     // Preserve future wire values when unrelated entries are written back to JSONL.
     private var rawOutputMode: String?
     private enum CodingKeys: String, CodingKey {
-        case id, createdAt, durationSeconds, activeApp, rawText, polishedText, audioPath
+        case id, createdAt, durationSeconds, activeApp, activeAppIsBaseName, rawText, polishedText, audioPath
         case asrLatencyMs, polishLatencyMs, status, errorMessage, asrWarning, audioWarning, disableRecentHistory
         case rawOutputMode = "outputMode"
     }
@@ -64,7 +71,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
         self.id = id
         self.createdAt = createdAt
         self.durationSeconds = durationSeconds
-        self.activeApp = activeApp
+        self.activeApp = PromptBuilder.appName(activeApp)
+        self.activeAppIsBaseName = true
         self.rawText = rawText
         self.polishedText = polishedText
         self.audioPath = audioPath
@@ -92,7 +100,8 @@ public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
     func matchesSnapshot(_ other: HistoryEntry) -> Bool {
         rawOutputMode == other.rawOutputMode &&
         rawText == other.rawText && polishedText == other.polishedText && status == other.status &&
-        activeApp == other.activeApp && audioPath == other.audioPath && asrWarning == other.asrWarning &&
+        activeApp == other.activeApp && activeAppIsBaseName == other.activeAppIsBaseName &&
+        audioPath == other.audioPath && asrWarning == other.asrWarning &&
         audioWarning == other.audioWarning && errorMessage == other.errorMessage &&
         disableRecentHistory == other.disableRecentHistory && polishLatencyMs == other.polishLatencyMs &&
         asrLatencyMs == other.asrLatencyMs && durationSeconds == other.durationSeconds
@@ -122,6 +131,7 @@ public final class HistoryStore: @unchecked Sendable {
     private var activeAudioPaths: Set<String> = []
     private let snapshotLock = NSLock()
     private var entries: [HistoryEntry] = []
+    private let recentHistory = RecentHistoryContext()
     private var limit: Int
     private var keepRecordings: Int
 
@@ -149,6 +159,11 @@ public final class HistoryStore: @unchecked Sendable {
         self.keepRecordings = max(0, keepRecordings)
         // Writes always reload under flock and propagate read errors before replacing anything.
         entries = (try? loadFromDisk()) ?? []
+    }
+
+    func recentContext(for draft: HistoryEntry, session: WindowSnapshot.Session?) -> String? {
+        guard let session, draft.outputMode == .polish else { return nil }
+        return recentHistory.build(for: draft, session: session, entries: recent(limit: 20))
     }
 
     public func recent(limit maxCount: Int? = nil) -> [HistoryEntry] {
@@ -188,7 +203,7 @@ public final class HistoryStore: @unchecked Sendable {
     @discardableResult
     package func commit(
         _ proposed: HistoryEntry, replacing original: HistoryEntry? = nil,
-        beforeFileLock: (() -> Void)? = nil
+        recordingSession: WindowSnapshot.Session? = nil, beforeFileLock: (() -> Void)? = nil
     ) throws -> HistoryEntry {
         transactionLock.lock()
         defer { transactionLock.unlock() }
@@ -244,6 +259,14 @@ public final class HistoryStore: @unchecked Sendable {
         let next = Array(disk.prefix(limit))
         do {
             try saveToDiskLocked(next, isConditionalUpdate: original != nil)
+            // Only the winning automatic commit can establish a binding. A manual
+            // rewrite must not inherit one; a stale writer returning early cannot add one.
+            if let recordingSession, entry.outputMode == .polish, entry.isCleanCompletion,
+               entry.disableRecentHistory != true, entry.hasPolishedText {
+                recentHistory.remember(id: entry.id, session: recordingSession)
+            } else if index != nil {
+                recentHistory.forget(id: entry.id)
+            }
             publish(next)
         } catch {
             if let previousAudio, let path = entry.audioPath {
