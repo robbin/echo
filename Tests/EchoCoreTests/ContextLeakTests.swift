@@ -71,6 +71,24 @@ extension TestRunner {
             try expect(!leaks(passage), "invented a reference")
         }
 
+        await runTest("formattedParagraphsAndListsCheckCopiesButAllowSupportedText") {
+            for (marker, value) in [("", passage), ("1. ", passage), ("• ", passage), ("- ", english), ("2. ", english)] {
+                let output = "第一段。\n\n第二段。\n\n\(marker)\(value)\n\n结尾。"
+                try expect(leaks(output, preceding: value) && leaks(output, history: value),
+                           "formatted paragraph or list hid unsupported text")
+                try expect(!leaks(output, source: "要点：" + value, preceding: value), "supported repetition rejected")
+            }
+            let path = "/src/orange/silver/meadows/gentle/morning/lanterns.txt"
+            let identifier = "orange_silver_meadows_gentle_morning_lanterns"
+            let terms = "SwiftPM、Echo 和 Qwen3-ASR"
+            let reference = "\(terms)。\n\(path)\n\(identifier)"
+            let output = "先检查 \(terms)。\n\n1. \(path)\n2. \(identifier)\n\n\(terms) 的配置没有变。"
+            try expect(!leaks(output, preceding: reference) && !leaks(output, history: reference),
+                       "normal terms or code references mistaken for prose")
+            try expect(!leaks("前言。\n\n• \(path)\n• \(identifier)", preceding: english),
+                       "code punctuation collapsed into matching English prose")
+        }
+
         await runTest("leakDetectorThresholdsAndLiteralNormalization") {
             let mixed = String(passage.prefix(12)) + "abcdefghijkl"
             for value in [String(passage.prefix(24)), mixed, english] {

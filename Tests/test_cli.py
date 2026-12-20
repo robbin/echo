@@ -116,7 +116,7 @@ class CLITests(unittest.TestCase):
 
         with HTTPServer(("127.0.0.1", 0), Fixture) as server:
             self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
-            self.config["llm"] = {"apiKey": "local-fixture", "baseUrl": f"http://127.0.0.1:{server.server_port}/v1"}
+            self.config["llm"].update(apiKey="local-fixture", baseUrl=f"http://127.0.0.1:{server.server_port}/v1")
             self.config["asr"] = {"endpoint": f"ws://127.0.0.1:{server.server_port}/asr"}
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
@@ -126,6 +126,25 @@ class CLITests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
         return result, requests
+
+    def test_polish_and_translation_send_independent_efforts(self):
+        payload = {"choices": [{"message": {"content": "OK."}}]}
+        self.config["llm"].update(disableThinking=True, reasoningEffort=" LOW ", translateReasoningEffort=" HIGH ")
+        for flags, effort in [((), "low"), (("--translate",), "high"), (("--translate",), "none")]:
+            with self.subTest(effort=effort):
+                if effort == "none":
+                    self.config["llm"]["translateReasoningEffort"] = "none"
+                result, requests = self.invoke_local_llm(200, payload, "polish", *flags, "sample speech")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(len(requests), 1)
+                body = requests[0]
+                self.assertEqual(body["reasoning_effort"], effort)
+                self.assertNotIn("enable_thinking", body)
+                self.assertNotIn("thinking", body)
+                if effort == "none":
+                    self.assertEqual(body["temperature"], 0.1)
+                else:
+                    self.assertNotIn("temperature", body)
 
     def test_polish_translate_one_character_uses_one_local_request(self):
         payload = {"choices": [{"message": {"content": "OK."}, "finish_reason": "stop"}]}
@@ -243,6 +262,35 @@ class CLITests(unittest.TestCase):
         self.assertIn("Option+R", result.stdout)
         self.assertNotIn("offline-fixture", result.stdout + result.stderr)
         self.assertNotIn("?model=", result.stdout)
+        self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
+
+    def test_doctor_reasoning_defaults_inheritance_and_provider_mapping(self):
+        fresh = subprocess.run([self.cli, "doctor"], env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(fresh.returncode, 0)
+        self.assertIn("中文整理：推理档位=low（Ollama Cloud，reasoning_effort=low）", fresh.stdout)
+        self.assertIn("英文直译：推理档位=high（Ollama Cloud，reasoning_effort=high） · 独立档位", fresh.stdout)
+        self.assertEqual(list(self.config_dir.iterdir()), [])
+
+        for llm, expected in [({}, "none"), ({"disableThinking": False}, "default"),
+                              ({"reasoningEffort": " HIGH ", "translateReasoningEffort": " \t"}, "high")]:
+            with self.subTest(expected=expected):
+                self.config["llm"] = llm
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0)
+                for label in ["中文整理", "英文直译"]:
+                    self.assertIn(f"{label}：推理档位={expected}", result.stdout)
+                self.assertIn("继承基础档位", result.stdout)
+                if expected == "default":
+                    self.assertNotIn("reasoning_effort=", result.stdout)
+                self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), self.config)
+
+        self.config["llm"] = {"baseUrl": "https://DashScope-Intl.AliyunCS.com/v1", "model": "QWEN-FLASH-2025",
+                              "reasoningEffort": "none", "translateReasoningEffort": "High"}
+        result = self.invoke("doctor")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("中文整理：推理档位=none（百炼，仅支持思考开关，enable_thinking=false）", result.stdout)
+        self.assertIn("英文直译：推理档位=high（百炼，仅支持思考开关，enable_thinking=true）", result.stdout)
+        self.assertNotIn("reasoning_effort=", result.stdout)
         self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
 
     def test_doctor_reports_independent_hotkeys_and_translation_readiness(self):

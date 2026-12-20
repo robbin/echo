@@ -32,6 +32,144 @@ class BenchmarkTests(unittest.TestCase):
             with self.subTest(outcome=expected):
                 self.assertEqual(bench.classify(code, entry, output), expected)
 
+    def test_translation_requires_completed_english_draft(self):
+        entry = {"status": "completed", "rawText": "原文", "outputMode": "translate_to_english",
+                 "polishedText": "English."}
+        self.assertEqual(bench.classify(0, entry, "", translate=True), "成功")
+        for changes in [{"outputMode": "polish"}, {"outputMode": None}, {"polishedText": ""},
+                        {"polishedText": " \n\t"}, {"polishedText": None}, {"polishedText": True},
+                        {"status": "raw_saved"}, {"status": "polish_failed"}, {"asrWarning": "warning"}]:
+            with self.subTest(changes=changes):
+                self.assertNotEqual(bench.classify(0, dict(entry, **changes), "", translate=True), "成功")
+        self.assertNotEqual(bench.classify(1, entry, "", translate=True), "成功")
+
+    def test_snapshot_new_install_and_legacy_reasoning(self):
+        config, vocab = bench.snapshot(None)
+        self.assertEqual(vocab, b"")
+        self.assertEqual(json.loads(config), {"llm": {"disableThinking": False, "reasoningEffort": "low",
+                                                    "translateReasoningEffort": "high"}})
+        self.assertEqual(bench.requested_effort(config, False), "low")
+        self.assertEqual(bench.requested_effort(config, True), "high")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.json"
+            for llm, base, translated in [
+                ({}, "none", "none"),
+                ({"disableThinking": False, "reasoningEffort": " "}, "default", "default"),
+                ({"reasoningEffort": "LOW", "translateReasoningEffort": None}, "low", "low"),
+                ({"reasoningEffort": "high", "translateReasoningEffort": " \t"}, "high", "high"),
+                ({"disableThinking": True, "reasoningEffort": " Low ", "translateReasoningEffort": " NONE "}, "low", "none"),
+            ]:
+                path.write_text(json.dumps({"llm": dict(llm, apiKey="fixture", ignored="extra")}))
+                config, _ = bench.snapshot(path)
+                self.assertEqual(json.loads(config)["llm"], dict(llm, apiKey="", apiKeyEnv="OLLAMA_API_KEY"))
+                self.assertEqual(bench.requested_effort(config, False), base)
+                self.assertEqual(bench.requested_effort(config, True), translated)
+
+    def test_blank_config_never_selects_new_install_defaults(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "a.pcm").write_bytes(bytes(16))
+            for flags in ([], ["--translate"]):
+                for args in (["--config", ""], ["--config", "   "], ["--config="], ["--config=\t"]):
+                    argv = [str(SCRIPT), temp, *flags, *args]
+                    errors = io.StringIO()
+                    with self.subTest(flags=flags, args=args), patch.object(sys, "argv", argv), \
+                         patch.object(bench, "build_cli") as build, patch.object(bench, "replay") as replay, \
+                         redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
+                        bench.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn("--config requires a non-empty file path", errors.getvalue())
+                    build.assert_not_called()
+                    replay.assert_not_called()
+
+    def test_null_sections_use_empty_object_defaults_without_enabling_thinking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            for sections in ({"llm": None}, {"asr": None}, {"llm": None, "asr": None}):
+                raw = json.dumps(sections).encode()
+                config.write_bytes(raw)
+                snapshot, _ = bench.snapshot(config)
+                config.write_text(json.dumps({key: {} for key in sections}))
+                self.assertEqual(snapshot, bench.snapshot(config)[0])
+                for translate in (False, True):
+                    self.assertEqual(bench.requested_effort(raw, translate), "none")
+                    self.assertEqual(bench.requested_effort(snapshot, translate), "none")
+
+    def test_invalid_sections_rejected_before_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config.json"
+            (Path(temp) / "a.pcm").write_bytes(bytes(16))
+            argv = [str(SCRIPT), temp, "--config", str(config)]
+            for section in ("asr", "llm"):
+                for value in (False, 0, "", [], ["invalid"]):
+                    raw = json.dumps({section: value}).encode()
+                    config.write_bytes(raw)
+                    with self.assertRaisesRegex(ValueError, section):
+                        bench.requested_effort(raw, True)
+                    errors = io.StringIO()
+                    with patch.object(sys, "argv", argv), patch.object(bench, "build_cli") as build, \
+                         patch.object(bench, "replay") as replay, redirect_stderr(errors), \
+                         self.assertRaises(SystemExit) as failure:
+                        bench.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn(f"{section} must be an object or null", errors.getvalue())
+                    build.assert_not_called()
+                    replay.assert_not_called()
+
+    def test_invalid_effort_is_a_usage_error_before_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "sample.pcm").write_bytes(bytes(16))
+            config = base / "config.json"
+            argv = [str(SCRIPT), temp, "--translate", "--config", str(config), "--output", str(base / "report.md")]
+            for field, value in [("reasoningEffort", 1), ("translateReasoningEffort", False)]:
+                config.write_text(json.dumps({"llm": {"translateReasoningEffort": "high", field: value}}))
+                errors = io.StringIO()
+                with patch.object(sys, "argv", argv), patch.object(bench, "build_cli") as build, redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as failure:
+                        bench.main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn(f"llm.{field} must be a string", errors.getvalue())
+                    self.assertNotIn("Traceback", errors.getvalue())
+                    build.assert_not_called()
+
+    def test_translate_forwards_flags_checks_history_and_preserves_report_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            samples = base / "samples"
+            samples.mkdir()
+            draft = "First paragraph.\n\nSecond paragraph:\n1. one\n2. two\n   - nested\n\n```"
+            results = [("translate_to_english", draft), ("polish", "中文稿"), ("translate_to_english", " ")]
+            for i in range(len(results)):
+                (samples / f"{i}.pcm").write_bytes(bytes(16))
+            report = base / "report.md"
+            roots = []
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual(cmd[:-1], ["echo-cli", "replay", "--translate", "--save-history", "--fast"])
+                root = Path(kwargs["env"]["ECHO_CONFIG_DIR"])
+                self.assertNotIn(root, roots)
+                roots.append(root)
+                self.assertEqual((root / "config.json").read_bytes(), bench.snapshot(None)[0])
+                self.assertEqual((root / "config.json").stat().st_mode & 0o777, 0o600)
+                mode, text = results[int(Path(cmd[-1]).stem)]
+                entry = {"status": "completed", "rawText": "第一段\n\n第二段", "outputMode": mode, "polishedText": text}
+                (root / "history").mkdir()
+                (root / "history/entries.jsonl").write_text(json.dumps(entry))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            argv = [str(SCRIPT), str(samples), "--translate", "--output", str(report)]
+            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli", return_value=Path("echo-cli")), \
+                 patch.object(subprocess, "run", fake_run), redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main(), 1)
+            self.assertEqual(len(roots), 3)
+            self.assertFalse(any(root.exists() for root in roots))
+            text = report.read_text()
+            self.assertIn("输出模式：英文直译（translate_to_english），请求推理档位：high", text)
+            self.assertIn("成功 1 / 空转写 0 / ASR 失败 0 / 润色失败 2", text)
+            self.assertIn("第一段\n\n第二段", text)
+            self.assertIn("Echo 英文译稿：", text)
+            self.assertIn(f"````\n{draft}\n````", text)
+
     def test_rejects_escaping_paths_before_conversion_or_replay(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -50,10 +188,11 @@ class BenchmarkTests(unittest.TestCase):
             ]))
             output = base / "report.md"
             argv = [str(SCRIPT), str(samples), "--manifest", str(manifest), "--output", str(output)]
-            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli", return_value=Path("unused")), \
-                 patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()):
-                self.assertEqual(bench.main(), 1)
-                run.assert_not_called()
+            for flags in ([], ["--translate"]):
+                with patch.object(sys, "argv", argv + flags), patch.object(bench, "build_cli", return_value=Path("unused")), \
+                     patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()):
+                    self.assertEqual(bench.main(), 1)
+                    run.assert_not_called()
             text = output.read_text()
             self.assertIn("ASR 失败 4", text)
             self.assertEqual(text.count("路径越界拒绝"), 4)
@@ -62,6 +201,61 @@ class BenchmarkTests(unittest.TestCase):
                 bench.resolve_sample(samples.resolve(), {"name": "link.ogg"})
             self.assertEqual(bench.resolve_sample(samples.resolve(), {"name": "", "id": "fallback"}),
                              (samples / "fallback.pcm").resolve())
+
+    def test_manifest_rejects_unsupported_formats_and_aliases_without_id_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            samples = root / "samples"
+            samples.mkdir()
+            (samples / "fallback.pcm").write_bytes(bytes(16))
+            names = ["list.m3u8", "file.TXT", "media.concat", "no-extension"]
+            for name in names:
+                (samples / name).write_bytes(b"not audio")
+            (samples / "alias.mp3").symlink_to("list.m3u8")
+            (samples / "alias.txt").symlink_to("fallback.pcm")
+            names.extend(["alias.mp3", "alias.txt"])
+            manifest = samples / "samples.json"
+            manifest.write_text(json.dumps([{"filename": name, "id": "fallback"} for name in names]))
+            report = root / "report.md"
+            argv = [str(SCRIPT), str(samples), "--manifest", str(manifest), "--output", str(report)]
+            with patch.object(sys, "argv", argv), patch.object(bench, "build_cli", return_value=Path("unused")), \
+                 patch.object(bench, "replay") as replay, patch.object(subprocess, "run") as run, redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main(), 1)
+                replay.assert_not_called()
+                run.assert_not_called()
+            self.assertEqual(report.read_text().count("不支持的音频格式"), len(names))
+            for name in names:
+                with self.assertRaisesRegex(bench.RejectedSample, "不支持的音频格式"):
+                    bench.resolve_sample(samples.resolve(), {"name": name, "id": "fallback"})
+
+    def test_replay_forces_local_audio_demuxers_and_only_pcm_bypasses_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            for ext, expected in [(".OGG", "ogg"), (".wav", "wav"), (".M4A", "mov"), (".mp3", "mp3"), (".PCM", None)]:
+                src = root / ("sample" + ext)
+                src.write_bytes(bytes(16))
+                self.assertEqual(bench.resolve_sample(root, {"name": src.name}), src)
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
+                    bench.replay(Path("echo-cli"), src, True, b"{}", b"")
+                cli = run.call_args_list[-1].args[0]
+                self.assertEqual(cli[:2], ["echo-cli", "replay"])
+                if expected is None:
+                    self.assertEqual(run.call_count, 1)
+                    self.assertEqual(cli[-1], str(src))
+                    continue
+                self.assertEqual(run.call_count, 2)
+                conversion = run.call_args_list[0]
+                cmd = conversion.args[0]
+                self.assertTrue(conversion.kwargs["check"])
+                self.assertEqual(cmd[cmd.index("-i") + 1], str(src))
+                options = cmd[:cmd.index("-i")]
+                self.assertEqual(options[options.index("-f") + 1], expected)
+                self.assertEqual(options[options.index("-protocol_whitelist") + 1], "file")
+                if expected == "mov":
+                    self.assertEqual(options[options.index("-enable_drefs") + 1], "0")
+                    self.assertEqual(options[options.index("-use_absolute_path") + 1], "0")
+                self.assertEqual(cli[-1], cmd[-1])
+                self.assertEqual(Path(cli[-1]).parent, Path(run.call_args.kwargs["env"]["ECHO_CONFIG_DIR"]))
 
     def test_snapshot_matches_exact_llm_provider_without_copying_credentials(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -131,7 +325,8 @@ class BenchmarkTests(unittest.TestCase):
     def test_custom_endpoints_require_explicit_environment_name(self):
         with tempfile.TemporaryDirectory() as temp:
             config = Path(temp) / "config.json"
-            for url in ["https://ollama.com.example.org/v1", "https://other.invalid/api.deepseek.com",
+            for url in ["https://dashscope-us.aliyuncs.com/v1", "https://cn-hongkong.dashscope.aliyuncs.com/v1",
+                        "https://ollama.com.example.org/v1", "https://other.invalid/api.deepseek.com",
                         "http://ollama.com/v1", "https://dashscope.aliyuncs.com:8443/v1", "http://localhost:11434/v1"]:
                 config.write_text(json.dumps({"llm": {"baseUrl": url, "apiKeyEnv": "OTHER", "apiKey": "unused"}}))
                 with self.subTest(url=url):
@@ -211,6 +406,7 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertFalse(any(root.exists() for root in roots))
                 text = report.read_text()
                 self.assertIn("成功 1 / 空转写 0 / ASR 失败 0 / 润色失败 0 / 回退原文 1", text)
+                self.assertIn("输出模式：中文整理（polish），请求推理档位：none", text)
                 self.assertNotIn("private failure details", text)
                 self.assertEqual(report.stat().st_mode & 0o777, 0o600)
             self.assertEqual(builds, [["swift", "build", "--product", "echo-cli"]] * 2)

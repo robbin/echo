@@ -68,8 +68,10 @@ struct EchoCLI {
         print("词表文件：\(config.resolvedVocabURL.path)（词条 \(vocab.terms.count) 个，纠错映射 \(vocab.mappings.count) 条）")
         print("ASR 节点：\(ErrorSanitizer.endpointSummary(config.asr.endpoint, apiKey: asrKey))")
         print("ASR Key：\(asrKey.isEmpty ? "未配置（请填 config.json asr.apiKey 或环境变量 \(config.asr.apiKeyEnv)）" : "已配置（长度 \(asrKey.count)）")")
-        let effortDisplay = config.llm.reasoningEffort.isEmpty ? "default" : config.llm.reasoningEffort
-        print("LLM 节点：\(ErrorSanitizer.endpointSummary(config.llm.baseUrl, apiKey: llmKey)) · 模型 \(config.llm.model) · 推理档位=\(effortDisplay)")
+        print("LLM 节点：\(ErrorSanitizer.endpointSummary(config.llm.baseUrl, apiKey: llmKey)) · 模型 \(config.llm.model)")
+        let inheritance = config.llm.translationInheritsReasoningEffort ? "继承基础档位" : "独立档位"
+        print("中文整理：\(ReasoningRequest(config: config.llm, mode: .polish).summary)")
+        print("英文直译：\(ReasoningRequest(config: config.llm, mode: .translateToEnglish).summary) · \(inheritance)")
         print("LLM Key：\(llmKey.isEmpty ? "未配置（请填 config.json llm.apiKey 或环境变量 \(config.llm.apiKeyEnv)）" : "已配置（长度 \(llmKey.count)）")")
         let keys = ValidatedHotkeys(config)
         func describe(_ key: NormalizedHotkey?, error: HotkeyValidationError?) -> String {

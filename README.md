@@ -79,7 +79,7 @@ git pull && ./scripts/install.sh
 
 ### 第三步：填写 API Key 配置
 
-首次启动 Echo 后，点击顶部菜单栏图标 -> 「打开配置 (config.json)」，或者直接从示例模板复制：
+首次启动 Echo 后，点击顶部菜单栏图标 -> 「打开配置 (config.json)」。如果尚未创建配置，也可以直接从示例模板复制。升级时请保留已有文件，不要用模板覆盖：
 
 ```bash
 mkdir -p -m 700 ~/.config/echo
@@ -151,7 +151,11 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ## 配置说明
 
-配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey`、`translateHotkey` 都可以只填要修改的字段。缺省或 `null` 通常使用默认值，唯一例外是 `translateHotkey: null` 会关闭翻译热键；类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey`、`translateHotkey` 都可以只填要修改的字段。缺省或 `null` 通常使用默认值；`translateHotkey: null` 会关闭翻译热键，推理档位按下方兼容规则处理。类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
+
+新安装默认请求中文整理 `low`、英文直译 `high`。升级不会自动改写已有配置或开启思考。旧文件没有英文档位时，英文继续沿用基础档位，切换静音重存也不会自动补上 `high`。如果连 `llm` 或所有思考字段都没有，两种模式仍按旧默认关闭思考。
+
+想沿用旧设置，只需保留原文件。想分别调节两种模式，在 `llm` 中明确写入 `reasoningEffort` 和 `translateReasoningEffort`。例如中文用 `"none"`、英文用 `"high"`。思考可能延长等待首字的时间，实际分档和耗时取决于服务端与模型。
 
 ### 常见润色服务端点配置
 
@@ -164,8 +168,9 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
   "model": "deepseek-v4.1-flash",
   "apiKey": "",
   "apiKeyEnv": "OLLAMA_API_KEY",
-  "disableThinking": true,
-  "reasoningEffort": "none"
+  "disableThinking": false,
+  "reasoningEffort": "low",
+  "translateReasoningEffort": "high"
 }
 ```
 
@@ -178,12 +183,13 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
   "model": "deepseek-flash",
   "apiKey": "",
   "apiKeyEnv": "DEEPSEEK_API_KEY",
-  "disableThinking": true,
-  "reasoningEffort": "none"
+  "disableThinking": false,
+  "reasoningEffort": "low",
+  "translateReasoningEffort": "high"
 }
 ```
 
-也可以将 `model` 换为 `deepseek-chat`；访问 `api.deepseek.com` 时代码会自动附带 `thinking: {"type": "disabled"}` 关闭思考以降低延迟。
+直连推荐 `deepseek-flash`。Echo 会按本次档位一起发送 `thinking.type` 与 `reasoning_effort`，设为 `"none"` 时关闭思考。
 
 3. 阿里云百炼同账号润色（只需一个百炼 Key）
 
@@ -194,9 +200,13 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
   "model": "qwen-flash",
   "apiKey": "",
   "apiKeyEnv": "DASHSCOPE_API_KEY",
-  "disableThinking": true
+  "disableThinking": false,
+  "reasoningEffort": "low",
+  "translateReasoningEffort": "high"
 }
 ```
+
+百炼 `qwen-flash` 及 `qwen-flash-*` 仅发送 `enable_thinking` 开关，不发送具体强度。上例的 `low` 和 `high` 都表示开启；需要关闭时把对应档位设为 `"none"`。
 
 4. 关闭润色，仅使用实时语音识别原文
 
@@ -210,6 +220,10 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
 | `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
+| `llm.reasoningEffort` | `"low"` | 新装基础档位，中文直接使用。`"none"` 关闭思考；显式档位优先于旧开关 |
+| `llm.translateReasoningEffort` | `"high"` | 只覆盖英文直译；缺省、`null`、空串或纯空白均继承基础档位 |
+| `llm.disableThinking` | `false` | 旧配置兼容字段。仅基础档位缺省、`null` 或空白时生效：`true` 关闭，`false` 沿用服务商默认；旧文件缺少此字段按 `true` 处理 |
+| `llm.temperature` | `0.1` | 请求开启思考时省略，关闭思考或沿用服务商默认时发送 |
 | `llm.minCharsToPolish` | `4` | 仅限制中文自动整理；手动重试和英文直译不受此限制 |
 | `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
@@ -222,7 +236,9 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
 | `fallbackToRawOnPolishError` | `true` | 仅控制中文整理失败时是否回退输出 ASR 原文，英文直译始终不回退 |
 
-长稿达到阈值后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次整理或翻译按失败处理，不输出半稿。
+排版与并发分块是两件事。每块原文去掉首尾空白后达到 150 字，Echo 会提醒模型在语义推进、转折或举例处自然分段。单一意思不硬拆，明显换题的短文也可分段。段间空一行，连续列表项只换行一次。
+
+长稿达到并发阈值（默认 1800 字）后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次整理或翻译按失败处理，不输出半稿。
 
 ### 自定义全局快捷键
 
@@ -256,7 +272,7 @@ K8S -> Kubernetes
 Swfit -> Swift
 ```
 
-每次开始录音时自动重新加载，无需重启应用。
+每次开始录音时自动重新加载，无需重启应用。英文直译使用英文说明，词条和映射仍按原内容及顺序作为只读参考。
 
 ### 数据目录与隐私留底
 
@@ -289,7 +305,7 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 
 ### 离线只读检查
 
-`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 显示两组热键的配置状态和英文翻译就绪状态，不探测系统热键占用。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
+`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 显示两组热键、英文翻译就绪状态、中文和英文各自的请求档位、英文是否继承以及实际发送的推理参数。它会标明百炼仅支持开关的情况，不探测系统热键占用或服务端能力。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
 
 ```bash
 swift run echo-cli doctor
@@ -323,7 +339,16 @@ swift run echo-cli history --all    # 查看全部本地历史
 
 `replay` 默认使用独立临时历史与录音目录（等同于 `--no-history`），结束后自动清理。识别失败时只报告原因，不提示已留底。只有显式传入 `--save-history` 才写入目标配置目录，连续回放也不会把前一条整理稿发送给 LLM；识别失败且已保存录音时，会提示查看该目录下的 `recordings/pending/`。
 
-使用 `scripts/benchmark-samples.py <样本目录> --config <配置文件>` 联网评测时，脚本不复制配置中的 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
+批量联网评测默认做中文整理，加 `--translate` 改为英文直译。每条样本使用独立临时配置和历史目录。报告标明模式与请求档位，保留段落和列表换行。英文模式只把成功完成、模式匹配且有非空译稿的记录计为成功，回退原文不算成功。
+
+```bash
+python3 scripts/benchmark-samples.py /path/to/samples --output /tmp/echo-polish.md
+python3 scripts/benchmark-samples.py /path/to/samples --translate --config /path/to/test-config.json --output /tmp/echo-english.md
+```
+
+样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
+
+不传 `--config` 时使用新装默认档位和空词表。显式传入空路径会报错退出，不回退到默认服务。传入有效路径时从指定配置提取允许的参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
 
 - ASR：仅 `wss://dashscope.aliyuncs.com` 和 `wss://dashscope-intl.aliyuncs.com` 使用 `DASHSCOPE_API_KEY`。省略 `asr.endpoint` 时沿用默认百炼端点。自定义端点须传 `--asr-api-key-env ENV_NAME`。
 - LLM：标准 HTTPS 主机 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义端点须传 `--llm-api-key-env ENV_NAME`。
