@@ -601,6 +601,45 @@ extension TestRunner {
             try expect(try f.diskEntry().trustedAppName == "Echo", "lost app provenance")
         }
 
+        await runTest("automaticFinishOmitsBothAppFallbackAndWindowHistoryFromFirstSave") {
+            let f = try RecordingFixture(root, keep: 5)
+            let window = sampleWindow()
+            let first = f.pipeline { _, _, _, _, _ in PolishResult(text: "EarlierDraft", latencyMs: 1) }
+            try await f.record(first)
+            _ = try await first.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+
+            for stop in [nil, window] {
+                let finishedASR = Flag(), isolatedDraft = Flag()
+                let pipe = f.pipeline(asr: TestASR(onFinish: { finishedASR.set() })) { raw, app, history, _, _ in
+                    let saved = try f.diskEntry()
+                    try expect(saved.status == .rawSaved && saved.activeApp == nil && saved.disableRecentHistory == true,
+                               "raw save retained context")
+                    try expect(app == nil && history == nil, "automatic polish received private context")
+                    return PolishResult(text: "AutomaticDraft", latencyMs: 1)
+                }
+                try await f.record(pipe)
+                let completion = try await pipe.finishAndPolish(captureInterrupted: false, startWindow: window,
+                                                                stopWindow: stop, omitContextAndRecentHistory: true) { stage in
+                    if case .rawSaved(let entry) = stage, entry.activeApp == nil,
+                       entry.disableRecentHistory == true { isolatedDraft.set() }
+                }
+                let saved = try f.diskEntry()
+                try expect(finishedASR.isSet && isolatedDraft.isSet && completion?.textToOutput == "AutomaticDraft",
+                           "missing ASR, raw save or isolated polish")
+                try expect(saved.activeApp == nil && saved.disableRecentHistory == true &&
+                           saved.durationSeconds == Double(f.pcm.count) / Double(AudioFormat.bytesPerSecond),
+                           "completion restored context or changed WAV duration")
+                try f.verifyAudio(saved)
+            }
+            let next = f.pipeline { raw, app, history, _, _ in
+                try expect(app == "Echo" && history == "EarlierDraft", "automatic draft associated with next window")
+                return PolishResult(text: raw, latencyMs: 1)
+            }
+            try await f.record(next)
+            let result = try await next.finishAndPolish(captureInterrupted: false, startWindow: window, stopWindow: window)
+            try expect(result?.entry.status == .completed, "unexpected fallback on manual stop")
+        }
+
         await runTest("pipelineOnlyInjectsHistoryForTheSameLiveWindowOnFirstPolish") {
             var f = try RecordingFixture(root, translationReady: true)
             f.config.llm.minCharsToPolish = 0
@@ -1078,6 +1117,74 @@ extension TestRunner {
                 try f.store.upsert(HistoryEntry(rawText: "后续记录"))
                 try f.verifyAudio(saved)
             }
+        }
+
+        await runTest("cancellationAtSilentDiscardBoundaryPreservesClosedWAV") {
+            let f = try RecordingFixture(root)
+            let writer = try WAVWriter(url: f.pending.appendingPathComponent("silent.wav"))
+            writer.append(f.pcm)
+            try writer.close()
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try RecordingPipeline.discardSilentRecording(writer)
+            }
+            let error = try await expectedFailure { try await task.value }
+            try expect(error is CancellationError, "discard ignored cancellation")
+            try expect(try AudioFormat.readPCM16(from: writer.url) == f.pcm, "cancelled discard lost audio")
+        }
+
+        await runTest("stopTimeCaptureLossProtectsWAVAndSuppressesPartialOutput") {
+            for recovered in [false, true] {
+                for transcript in ["", "中断前的残稿"] {
+                    let f = try RecordingFixture(root)
+                    let finished = Flag(), polished = Flag()
+                    let pipe = f.pipeline(asr: TestASR(text: transcript, onFinish: { finished.set() })) { _, _, _, _, _ in
+                        polished.set()
+                        return PolishResult(text: "unexpected", latencyMs: 1)
+                    }
+                    try await pipe.start(activeApp: "Echo")
+                    var policy = SilenceAutoStop(startedAt: 0, silenceAutoStopSeconds: 60)
+                    let first = recovered ? f.pcm.prefix(2) : f.pcm
+                    policy.appendPCM(first, at: 100_000_000)
+                    await pipe.appendAudio(first)
+                    if recovered {
+                        let next = f.pcm.suffix(2)
+                        policy.appendPCM(next, at: 5_200_000_000)
+                        await pipe.appendAudio(next)
+                    }
+                    let lost = policy.hasCaptureLoss(at: 5_210_000_000)
+                    try expect(lost, "stop lost the interruption")
+                    let window = sampleWindow()
+                    do {
+                        let result = try await pipe.finishAndPolish(captureInterrupted: lost, startWindow: window,
+                                                                    stopWindow: window, omitContextAndRecentHistory: lost)
+                        try expect(!transcript.isEmpty && result?.textToOutput == "" && result?.entry.asrWarning != nil,
+                                   "partial draft offered for output or empty ASR treated as normal")
+                    } catch PipelineFailure.asrFailed(let reason) {
+                        try expect(transcript.isEmpty && reason.contains("采集中断"), "unexpected ASR failure")
+                    }
+                    let saved = try f.diskEntry()
+                    try expect(finished.isSet && !polished.isSet && saved.rawText == transcript, "wrong ASR or LLM path")
+                    try expect(saved.activeApp == nil && saved.disableRecentHistory == true, "lost capture retained context")
+                    try expect(saved.status == (transcript.isEmpty ? .asrFailed : .completed), "wrong protection status")
+                    try f.verifyAudio(saved)
+                }
+            }
+        }
+
+        await runTest("automaticFinishStillProtectsInterruptedEmptyASR") {
+            let f = try RecordingFixture(root)
+            let finished = Flag()
+            let pipe = f.pipeline(asr: TestASR(text: "", onFinish: { finished.set() }))
+            try await f.record(pipe)
+            let error = try await expectedFailure {
+                try await pipe.finishAndPolish(captureInterrupted: true, omitContextAndRecentHistory: true)
+            }
+            let saved = try f.diskEntry()
+            try expect(finished.isSet && error.localizedDescription.contains("中断") && saved.status == .asrFailed,
+                       "lost capture treated as safe silence")
+            try expect(saved.activeApp == nil && saved.disableRecentHistory == true, "ASR failure retained context")
+            try f.verifyAudio(saved)
         }
 
         await runTest("pipelineCancellationDuringSendOrASRFinishPreservesWAV") {

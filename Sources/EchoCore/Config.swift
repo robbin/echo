@@ -242,10 +242,12 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var fallbackToRawOnPolishError: Bool
     public var interactionSounds: Bool
     public var muteBackgroundAudio: Bool
+    public var silenceAutoStopSeconds: Int
 
     private enum CodingKeys: String, CodingKey {
         case asr, llm, hotkeyMode, hotkey, translateHotkey, vocabPath, historyLimit, keepAudioRecordings
         case pasteRestoreDelayMs, fallbackToRawOnPolishError, interactionSounds, muteBackgroundAudio
+        case silenceAutoStopSeconds
     }
 
     public init(
@@ -260,7 +262,8 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         pasteRestoreDelayMs: Int = 150,
         fallbackToRawOnPolishError: Bool = true,
         interactionSounds: Bool = false,
-        muteBackgroundAudio: Bool = true
+        muteBackgroundAudio: Bool = true,
+        silenceAutoStopSeconds: Int = 60
     ) {
         self.asr = asr
         self.llm = llm
@@ -274,6 +277,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.fallbackToRawOnPolishError = fallbackToRawOnPolishError
         self.interactionSounds = interactionSounds
         self.muteBackgroundAudio = muteBackgroundAudio
+        self.silenceAutoStopSeconds = silenceAutoStopSeconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -301,6 +305,20 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         self.fallbackToRawOnPolishError = try c.decodeIfPresent(Bool.self, forKey: .fallbackToRawOnPolishError) ?? defaults.fallbackToRawOnPolishError
         self.interactionSounds = try c.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? defaults.interactionSounds
         self.muteBackgroundAudio = try c.decodeIfPresent(Bool.self, forKey: .muteBackgroundAudio) ?? defaults.muteBackgroundAudio
+        do {
+            silenceAutoStopSeconds = try c.decodeIfPresent(Int.self, forKey: .silenceAutoStopSeconds)
+                ?? defaults.silenceAutoStopSeconds
+        } catch {
+            throw Self.invalidSilenceTimeout
+        }
+        guard silenceAutoStopSeconds == 0 || (20...600).contains(silenceAutoStopSeconds) else {
+            throw Self.invalidSilenceTimeout
+        }
+    }
+
+    fileprivate static var invalidSilenceTimeout: DecodingError {
+        .dataCorrupted(.init(codingPath: [CodingKeys.silenceAutoStopSeconds],
+                             debugDescription: "silenceAutoStopSeconds 必须是 0 或 20...600 的整数秒"))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -318,6 +336,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         try c.encode(fallbackToRawOnPolishError, forKey: .fallbackToRawOnPolishError)
         try c.encode(interactionSounds, forKey: .interactionSounds)
         try c.encode(muteBackgroundAudio, forKey: .muteBackgroundAudio)
+        try c.encode(silenceAutoStopSeconds, forKey: .silenceAutoStopSeconds)
     }
 
     public var resolvedVocabURL: URL {
@@ -386,7 +405,16 @@ public enum ConfigLoader {
     /// Missing config is not an error. Never create directories, write defaults or repair permissions.
     package static func readIfPresent(from url: URL = EchoPaths.configFile) throws -> EchoConfig? {
         do {
-            return try JSONDecoder().decode(EchoConfig.self, from: Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            let config = try JSONDecoder().decode(EchoConfig.self, from: data)
+            // JSONDecoder accepts 20.0 and 2e1 as Int. Only the JSON input boundary
+            // can distinguish their representation from an integer token.
+            let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if let number = fields?["silenceAutoStopSeconds"] as? NSNumber,
+               ["d", "f"].contains(String(cString: number.objCType)) {
+                throw EchoConfig.invalidSilenceTimeout
+            }
+            return config
         } catch CocoaError.fileReadNoSuchFile {
             return nil
         }

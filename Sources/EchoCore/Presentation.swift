@@ -64,6 +64,47 @@ package struct HotkeyPresentation: Sendable {
     }
 }
 
+package enum RecordingReminder: Equatable, Sendable {
+    case warning(String)
+    case countdown(Int)
+    case noAudio
+    case normal
+
+    package init(audioWarning: String?, countdownSeconds: Int?, noAudioWarning: Bool) {
+        if let audioWarning, !audioWarning.isEmpty {
+            self = .warning(audioWarning)
+        } else if let countdownSeconds, (1...10).contains(countdownSeconds) {
+            self = .countdown(countdownSeconds)
+        } else {
+            self = noAudioWarning ? .noAudio : .normal
+        }
+    }
+
+    package var message: String? {
+        switch self {
+        case .warning(let text): return text
+        case .countdown(let seconds): return "\(seconds) 秒后自动结束"
+        case .noAudio: return "未检测到声音"
+        case .normal: return nil
+        }
+    }
+}
+
+package enum AutoStopOutcome: Sendable {
+    case copied, savedOnly, noSpeech
+
+    package func message(usedRawFallback: Bool = false, asrWarning: String? = nil) -> String {
+        let result: String
+        switch self {
+        case .copied: result = "结果已复制"
+        case .savedOnly: result = "已保存至最近记录，未覆盖剪贴板"
+        case .noSpeech: result = "未识别到语音内容"
+        }
+        let fallback = usedRawFallback ? "润色失败，已回退 ASR 原文" : nil
+        return ["静默自动结束，" + result, fallback, asrWarning].compactMap { $0 }.joined(separator: "。")
+    }
+}
+
 package enum ToastSource {
     case session
     case menu

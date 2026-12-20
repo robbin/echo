@@ -28,6 +28,12 @@ package struct HotkeyGestureMachine: Sendable {
     private let threshold: UInt64
     private var tracking: Tracking?
     private var lastEvent: UInt64 = 0
+    private var endedAt: UInt64?
+
+    package var isHoldingInitiatingKey: Bool {
+        if case .holding = tracking { return true }
+        return false
+    }
 
     package init(mode: HotkeyMode = .hybrid, thresholdNanoseconds: UInt64 = 400_000_000) {
         self.mode = mode
@@ -42,7 +48,7 @@ package struct HotkeyGestureMachine: Sendable {
     }
 
     package mutating func press(_ key: NormalizedHotkey, at time: UInt64, state: State) -> Action {
-        guard time >= lastEvent else { return .none }
+        guard time >= lastEvent, endedAt.map({ time > $0 }) ?? true else { return .none }
         lastEvent = time
         switch state {
         case .idle:
@@ -76,8 +82,11 @@ package struct HotkeyGestureMachine: Sendable {
         }
     }
 
-    package mutating func reset() {
+    /// Pass the session end in the event clock domain to reject queued presses
+    /// even when no hotkey event caused the stop.
+    package mutating func reset(at time: UInt64? = nil) {
         tracking = nil
-        lastEvent = 0
+        lastEvent = max(lastEvent, time ?? lastEvent)
+        endedAt = lastEvent
     }
 }

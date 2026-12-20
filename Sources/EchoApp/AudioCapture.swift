@@ -88,6 +88,31 @@ enum AudioCapture {
     }
 }
 
+/// One successful capture owns this monitor together with its ActiveSession.
+/// The timer releases this lock before touching the engine, UI or pipeline.
+final class SilenceMonitor: @unchecked Sendable {
+    let startedAtUptimeNs: UInt64
+    private let lock = NSLock()
+    private var policy: SilenceAutoStop
+
+    init(seconds: Int) {
+        startedAtUptimeNs = AudioLevelBridge.nowUptimeNs()
+        policy = SilenceAutoStop(startedAt: startedAtUptimeNs, silenceAutoStopSeconds: seconds)
+    }
+
+    fileprivate func appendPCM(_ pcm: Data, at time: UInt64) {
+        lock.withLock { policy.appendPCM(pcm, at: time) }
+    }
+
+    func hasCaptureLoss(at time: UInt64) -> Bool {
+        lock.withLock { policy.hasCaptureLoss(at: time) }
+    }
+
+    func check(at time: UInt64, isHoldingInitiatingKey: Bool) -> SilenceAutoStop.Decision {
+        lock.withLock { policy.check(at: time, isHoldingInitiatingKey: isHoldingInitiatingKey) }
+    }
+}
+
 /// Engine and observer lifetime are main-thread only. The tap shares only the locked converter state.
 final class CaptureSession: @unchecked Sendable {
     let chunks: AsyncStream<Data>
@@ -99,6 +124,7 @@ final class CaptureSession: @unchecked Sendable {
     @MainActor private var hasTapInstalled = false
 
     private let stateLock = NSLock()
+    private var silenceMonitor: SilenceMonitor?
     private var stopped = false
     private var conversionFailed = false
     private var converter: AVAudioConverter?
@@ -188,6 +214,16 @@ final class CaptureSession: @unchecked Sendable {
         try engine.start()
     }
 
+    /// Called only on the instance returned by start(), never on a failed dual-path attempt.
+    @MainActor
+    func beginSilenceMonitoring(seconds: Int) -> SilenceMonitor {
+        stateLock.withLock {
+            let monitor = SilenceMonitor(seconds: seconds)
+            silenceMonitor = monitor
+            return monitor
+        }
+    }
+
     /// Detect a disconnected device even if its notification is still queued on the main thread.
     @MainActor
     @discardableResult
@@ -209,6 +245,7 @@ final class CaptureSession: @unchecked Sendable {
 
         let complete = stateLock.withLock {
             stopped = true
+            silenceMonitor = nil
             if drainTail {
                 drainConverterLocked()
                 if !chunkBuffer.isEmpty { chunkContinuation?.yield(chunkBuffer) }
@@ -346,6 +383,8 @@ final class CaptureSession: @unchecked Sendable {
             return nil
         }
         let pcm = Data(bytes: samples, count: Int(buffer.frameLength) * AudioFormat.bytesPerSample)
+        // Stamp and deliver in converter order, before splitting into 100 ms network chunks.
+        silenceMonitor?.appendPCM(pcm, at: AudioLevelBridge.nowUptimeNs())
         chunkBuffer.append(pcm)
         while chunkBuffer.count >= chunkTargetBytes {
             chunkContinuation?.yield(chunkBuffer.prefix(chunkTargetBytes))

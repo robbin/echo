@@ -27,6 +27,9 @@ struct EchoCLI {
             default:
                 usageError("未知命令：\(command)")
             }
+        } catch DecodingError.dataCorrupted(let context) where context.codingPath.last?.stringValue == "silenceAutoStopSeconds" {
+            fputs("配置错误：silenceAutoStopSeconds 必须是 0 或 20...600 的整数秒\n", stderr)
+            exit(1)
         } catch {
             fputs("错误：\(error.localizedDescription)\n", stderr)
             if command == "replay", args.contains("--save-history"), case PipelineFailure.asrFailed = error {
@@ -81,6 +84,8 @@ struct EchoCLI {
         print("主热键：\(describe(keys.primary))")
         print("英文直译热键：\(describe(keys.translate))")
         print("热键模式：\(config.hotkeyMode == .hybrid ? "混合模式（短按开关 / 长按松手即停）" : "点按开关")")
+        let timeout = config.silenceAutoStopSeconds
+        print("静默自动结束：" + (timeout == 0 ? "已关闭" : "\(timeout) 秒（结束前 10 秒提醒）"))
         print("英文翻译：\(config.llm.translationReadinessError()?.localizedDescription ?? "已就绪")")
     }
 

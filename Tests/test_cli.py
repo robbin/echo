@@ -178,6 +178,21 @@ class CLITests(unittest.TestCase):
                     else:
                         self.assertNotIn(prefix, user)
 
+    def test_replay_keeps_silence_past_app_timeout_and_trailing_audio(self):
+        self.config["silenceAutoStopSeconds"] = 20
+        sample = self.root / "long-pause.pcm"
+        pcm = bytes(21 * 32000) + b"\x34\x12" * 1600
+        sample.write_bytes(pcm)
+        result, requests = self.invoke_local_llm(200, {}, "replay", "--fast", "--no-polish",
+                                                 "--save-history", sample)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(requests, [])
+        self.assertIn("sample speech", result.stdout)
+        self.assertNotIn("静默自动结束", result.stdout)
+        entry = json.loads((self.config_dir / "history/entries.jsonl").read_text())
+        self.assertEqual(entry["durationSeconds"], len(pcm) / 32000)
+        self.assertEqual(Path(entry["audioPath"]).read_bytes()[44:], pcm)
+
     def test_saved_replays_never_share_recent_history(self):
         sample = self.root / "sample.pcm"
         sample.write_bytes(bytes(3200))
@@ -253,6 +268,31 @@ class CLITests(unittest.TestCase):
                         self.assertIn(entry["errorMessage"], result.stderr)
                         self.assertTrue(Path(entry["audioPath"]).is_file())
 
+    def test_doctor_silence_timeout_defaults_off_and_custom(self):
+        self.assertEqual(self.config.pop("silenceAutoStopSeconds"), 60)
+        for value in (None, 0, 20, 123, 600):
+            with self.subTest(seconds=value):
+                if value is not None:
+                    self.config["silenceAutoStopSeconds"] = value
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = "已关闭" if value == 0 else f"{value or 60} 秒（结束前 10 秒提醒）"
+                self.assertIn("静默自动结束：" + expected, result.stdout.splitlines())
+                self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), self.config)
+
+    def test_doctor_rejects_invalid_silence_timeout_without_echoing_config(self):
+        self.config["asr"].update(apiKey="private-fixture", endpoint="wss://example.invalid/?token=hidden-value")
+        for value in (10, 20.0, 601, "60", "sensitive-input"):
+            with self.subTest(seconds=value):
+                self.config["silenceAutoStopSeconds"] = value
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("silenceAutoStopSeconds", result.stderr)
+                self.assertIn("20...600", result.stderr)
+                for forbidden in ("private-fixture", "hidden-value", "sensitive-input", "token="):
+                    self.assertNotIn(forbidden, result.stdout + result.stderr)
+                self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), self.config)
+
     def test_doctor_accepts_partial_asr_and_hotkey(self):
         self.config = {"asr": {"apiKey": "offline-fixture"}, "hotkey": {"key": "r"}}
         result = self.invoke("doctor")
@@ -297,6 +337,7 @@ class CLITests(unittest.TestCase):
         result = subprocess.run([self.cli, "doctor"], env=self.env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
+        self.assertIn("静默自动结束：60 秒（结束前 10 秒提醒）", lines)
         self.assertIn("主热键：Option+Space / Option+E", lines)
         self.assertIn("英文直译热键：Option+Shift+Space / Option+Shift+E", lines)
         self.assertIn("热键模式：混合模式（短按开关 / 长按松手即停）", lines)
