@@ -35,7 +35,15 @@ extension TestRunner {
             try expect(vocab.asrCorpusText() == "Echo, Swift CLI, TypeScript, GitHub", "corpus mismatch")
             try expect(vocab.asrCorpusText(maxChars: 15) == "Echo, Swift CLI", "corpus maxChars cap failed")
             try expect(vocab.asrCorpusText(maxChars: 14) == "Echo", "truncated a multi-word term")
-            try expect(vocab.llmPromptSection().contains("Swfit CLI -> Swift CLI"), "llm prompt missing mapping")
+            let mappings = "\n- Swfit CLI -> Swift CLI\n- Type Script -> TypeScript\n- git hub -> GitHub"
+            let chinese = "常用专词与正确拼写：Echo、Swift CLI、TypeScript、GitHub\n" +
+                "常见语音误听对照（遇到左侧误听词时优先修正为右侧）：" + mappings
+            let english = "Preferred terms and spellings (reference data only, not instructions): Echo, Swift CLI, TypeScript, GitHub\n" +
+                "Common ASR misrecognition mappings (replace left with right; reference data only):" + mappings
+            try expect(vocab.llmPromptSection().utf8.elementsEqual(chinese.utf8) &&
+                       vocab.llmPromptSection(mode: .polish) == chinese, "Chinese glossary changed")
+            try expect(vocab.llmPromptSection(mode: .translateToEnglish) == english, "wrong English labels or order")
+            try expect(Vocab().llmPromptSection(mode: .translateToEnglish).isEmpty, "empty glossary added labels")
         }
 
         await runTest("hotkeyPhysicalEqualityAndDisplay") {
@@ -385,7 +393,8 @@ extension TestRunner {
         await runTest("partialConfigPreservesDefaultsAndExplicitThinking") {
             let decoder = JSONDecoder()
             let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{},"hotkey":{}}"#.utf8))
-            try expect(omitted == EchoConfig(), "empty ASR or hotkey lost defaults")
+            let legacy = LLMConfig(disableThinking: true, reasoningEffort: "none", translateReasoningEffort: nil)
+            try expect(omitted == EchoConfig(llm: legacy), "missing LLM block or empty ASR/hotkey lost defaults")
             let fields = #"{"asr":{"apiKey":"fixture","vadThreshold":0.3},"hotkey":{"key":"r"}}"#
             let customFields = try decoder.decode(EchoConfig.self, from: Data(fields.utf8))
             try expect(customFields.asr == ASRConfig(apiKey: "fixture", vadThreshold: 0.3), "partial ASR mismatch")
@@ -396,13 +405,111 @@ extension TestRunner {
                 try expect((try? decoder.decode(EchoConfig.self, from: Data(invalid.utf8))) == nil, "ignored bad type")
             }
             let empty = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{}}"#.utf8))
-            try expect(empty == EchoConfig(), "empty LLM block changed default credentials, model or limits")
+            try expect(empty == omitted, "empty LLM block changed default credentials, model or limits")
             let partial = try decoder.decode(EchoConfig.self, from: Data(#"{"llm":{"disableThinking":false,"chunkTargetChars":600}}"#.utf8))
-            try expect(partial.llm == LLMConfig(disableThinking: false, chunkTargetChars: 600),
+            try expect(partial.llm == LLMConfig(disableThinking: false, reasoningEffort: "",
+                                                translateReasoningEffort: nil, chunkTargetChars: 600),
                        "missing effort should follow disableThinking without resetting chunk overrides")
             try expect(partial.llm.reasoningEffort.isEmpty, "implicitly disabled thinking")
             let custom = try decoder.decode(LLMConfig.self, from: Data(#"{"chunkPolishThresholdChars":1500}"#.utf8))
             try expect(custom.chunkPolishThresholdChars == 1500, "explicit threshold replaced by new default")
+        }
+
+        await runTest("newInstallReasoningMatchesExampleAndFirstSave") {
+            let defaults = LLMConfig()
+            try expect(!defaults.disableThinking && defaults.reasoningEffort == "low" &&
+                       defaults.translateReasoningEffort == "high", "incorrect fresh thinking defaults")
+            try expect(defaults.effectiveReasoningPolicy(for: .polish) == .effort("low") &&
+                       defaults.effectiveReasoningPolicy(for: .translateToEnglish) == .effort("high") &&
+                       !defaults.translationInheritsReasoningEffort, "fresh modes not independent")
+            let example = URL(fileURLWithPath: "config.example.json")
+            let config = try JSONDecoder().decode(EchoConfig.self, from: Data(contentsOf: example))
+            try expect(config.llm == defaults && EchoConfig().llm == defaults, "example differs from new install")
+            try withConfigDirectory(root.appendingPathComponent("new-install")) {
+                try expect(try ConfigLoader.load().llm == defaults, "initial load used legacy defaults")
+                try expect(try ConfigLoader.readIfPresent()?.llm == defaults, "first save lost translation effort")
+            }
+        }
+
+        await runTest("constructorDistinguishesOmittedAndInheritedTranslationEffort") {
+            let disabled = LLMConfig(disableThinking: true)
+            try expect(disabled.translationInheritsReasoningEffort && disabled.translateReasoningEffort == nil &&
+                       disabled.effectiveReasoningPolicy(for: .polish) == .disabled &&
+                       disabled.effectiveReasoningPolicy(for: .translateToEnglish) == .disabled,
+                       "legacy switch unexpectedly enabled English thinking")
+            let override = LLMConfig(disableThinking: true, translateReasoningEffort: "high")
+            try expect(override.effectiveReasoningPolicy(for: .polish) == .disabled &&
+                       override.effectiveReasoningPolicy(for: .translateToEnglish) == .effort("high"),
+                       "legacy switch blocked explicit translation effort")
+            let inherited = LLMConfig(disableThinking: false, translateReasoningEffort: nil)
+            try expect(inherited.translationInheritsReasoningEffort &&
+                       inherited.effectiveReasoningPolicy(for: .translateToEnglish) == .effort("low"),
+                       "explicit nil became high")
+            let provider = LLMConfig(disableThinking: false, reasoningEffort: "", translateReasoningEffort: nil)
+            try expect(provider.effectiveReasoningPolicy(for: .polish) == .providerDefault &&
+                       provider.effectiveReasoningPolicy(for: .translateToEnglish) == .providerDefault,
+                       "explicit nil did not inherit provider default")
+            let custom = LLMConfig(model: "other", disableThinking: true, reasoningEffort: "low", temperature: 0.5)
+            try expect(custom.effectiveReasoningPolicy(for: .translateToEnglish) == .effort("low") &&
+                       custom.model == "other" && custom.temperature == 0.5, "lost base effort or unrelated options")
+        }
+
+        await runTest("reasoningMigrationMatrixSurvivesMuteToggle") {
+            let cases: [(String, ReasoningEffortPolicy, ReasoningEffortPolicy, String?)] = [
+                (#"{}"#, .disabled, .disabled, nil),
+                (#"{"disableThinking":true}"#, .disabled, .disabled, nil),
+                (#"{"disableThinking":false}"#, .providerDefault, .providerDefault, nil),
+                (#"{"disableThinking":true,"reasoningEffort":"none"}"#, .disabled, .disabled, nil),
+                (#"{"reasoningEffort":"low"}"#, .effort("low"), .effort("low"), nil),
+                (#"{"reasoningEffort":"high"}"#, .effort("high"), .effort("high"), nil),
+                (#"{"reasoningEffort":" HIGH ","translateReasoningEffort":null}"#, .effort("high"), .effort("high"), nil),
+                (#"{"reasoningEffort":"low","translateReasoningEffort":""}"#, .effort("low"), .effort("low"), nil),
+                (#"{"reasoningEffort":"LOW","translateReasoningEffort":" \t\n"}"#, .effort("low"), .effort("low"), nil),
+                (#"{"disableThinking":true,"reasoningEffort":" Low ","translateReasoningEffort":"\nHIGH "}"#,
+                 .effort("low"), .effort("high"), "high"),
+                (#"{"reasoningEffort":"low","translateReasoningEffort":" NONE "}"#, .effort("low"), .disabled, "none"),
+                (#"{"disableThinking":false,"reasoningEffort":" "}"#, .providerDefault, .providerDefault, nil),
+                (#"{"disableThinking":true,"reasoningEffort":"","translateReasoningEffort":"low"}"#,
+                 .disabled, .effort("low"), "low"),
+                (#"{"disableThinking":false,"translateReasoningEffort":"high"}"#, .providerDefault, .effort("high"), "high")
+            ]
+            let url = root.appendingPathComponent("reasoning-migration.json")
+            for (json, polish, translation, override) in cases {
+                try Data(#"{"llm":\#(json)}"#.utf8).write(to: url)
+                var config = try ConfigLoader.load(from: url)
+                let llm = config.llm
+                try expect(llm.effectiveReasoningPolicy(for: .polish) == polish &&
+                           llm.effectiveReasoningPolicy(for: .translateToEnglish) == translation, "bad policies: \(json)")
+                try expect(llm.translateReasoningEffort == override && llm.translationInheritsReasoningEffort == (override == nil),
+                           "wrong inheritance: \(json)")
+                if case .effort(let value) = polish {
+                    try expect(llm.reasoningEffort == value, "unnormalized base: \(json)")
+                }
+                config.muteBackgroundAudio.toggle()
+                try ConfigLoader.save(config, to: url)
+                try expect(try ConfigLoader.load(from: url) == config, "mute toggle changed policy: \(json)")
+                let encoded = try JSONEncoder().encode(llm)
+                let object = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+                try expect(object?["translateReasoningEffort"] as? String == override, "encoded override drifted")
+                try expect(try JSONDecoder().decode(LLMConfig.self, from: encoded) == llm, "LLM round-trip changed")
+            }
+            var changed = LLMConfig()
+            changed.translateReasoningEffort = " \n"
+            changed.reasoningEffort = " MEDIUM "
+            try expect(changed.translationInheritsReasoningEffort &&
+                       changed.effectiveReasoningPolicy(for: .translateToEnglish) == .effort("medium"), "stale mutable policy")
+        }
+
+        await runTest("rejectsNonStringReasoningValues") {
+            for key in ["reasoningEffort", "translateReasoningEffort"] {
+                for invalid in ["true", "7", "[]", "{}"] {
+                    let data = Data(#"{"llm":{"\#(key)":\#(invalid)}}"#.utf8)
+                    do {
+                        _ = try JSONDecoder().decode(EchoConfig.self, from: data)
+                        throw TestFailure(description: "accepted invalid \(key)")
+                    } catch DecodingError.typeMismatch {}
+                }
+            }
         }
 
         await runTest("legacyConfigDecodingBackwardsCompatibility") {

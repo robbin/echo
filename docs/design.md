@@ -16,7 +16,7 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
   -> 录音中按任一已注册的录音热键结束，模式不变
      |-- 排空转换器尾音，恢复系统声音，等待本地分片写入并入队，再发送 320ms 尾静音 + session.finish，胶囊实时显示「收尾识别中」
      |-- 立即将 ASR 原文落盘至 ~/.config/echo/history/entries.jsonl（防丢稿）
-     |-- 流式调用 OpenAI 兼容 LLM（显式关思考；达到默认 1800 字阈值后按句边界与续句保护分段并发整理或直译，带前段只读上下文）
+     |-- 流式调用 OpenAI 兼容 LLM（按模式选择推理档位；达到默认 1800 字阈值后按句边界与续句保护分段并发整理或直译，带前段只读上下文）
      |     胶囊实时展示阶段与已生成字数进度（不显示冗长文字预览）；原文保存后取消处理不删除原文
      `-- 校验前台应用是否切换：与停录时的 PID 相同才尝试自动粘贴；PID 不同或任一不可用则只复制并提示
 ```
@@ -62,9 +62,11 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 
 - `polish --app` 只接受调用者指定的应用基础名，沿用两种模式共用的请求清洗规则。`replay` 使用固定应用名 `echo-cli`，不提供窗口快照，即使指定 `--save-history` 也不注入最近历史。
 - `polish --translate` 直接翻译文本；`replay --translate` 将同一模式传入录音管线起止两端。回放解析参数时先拒绝 `--translate` 与 `--no-polish` 同用（退出码 2），不读配置或音频、不建目录、不联网。翻译不可用或失败返回 1，成功时区分英文直译和中文整理标题。
-- `doctor` 和 `history` 只读，缺失配置时使用内存默认值。未知选项返回用法错误。`history` 默认展示最新 20 条，加 `--all` 输出全部保留记录。回放在读音频前检查所需的 Key；`replay` 默认读取现有配置与词表，历史和录音使用独立临时目录，用完清理。`--no-history` 是兼容别名；只有显式 `--save-history` 才写入目标配置目录，两者互斥。管线默认使用所属 `HistoryStore` 的录音目录。`PipelineFailure.asrFailed` 仅携带已落盘的识别失败原因，App 补充历史菜单入口，CLI 默认隔离时不承诺留底，仅在 `--save-history` 确认保存后提示 `recordings/pending/`。启动失败、历史写入失败等不提示已保存。
-- `scripts/benchmark-samples.py` 每次执行 `swift build --product echo-cli`，按 SwiftPM 实际二进制路径回放。逐条解析样本和 ID 候选的真实路径，要求相对路径且解析后仍在样本根目录内。越界拒绝在 ffmpeg 与 CLI 之前完成，单列原因并计为 ASR 失败。每条样本独占临时 `ECHO_CONFIG_DIR`，仅在该目录内用 `--save-history` 获取结构化结果，不复用上一条历史。仅显式传入 `--config` 时提取允许的服务参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。ASR 仅对 WSS 主机 `dashscope.aliyuncs.com` 和 `dashscope-intl.aliyuncs.com` 自动选择 `DASHSCOPE_API_KEY`，`asr.endpoint` 缺省或为 `null` 时沿用默认百炼端点。LLM 按标准 HTTPS 主机精确匹配 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com`，分别读取 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。两类白名单均精确匹配协议和主机，仅允许省略端口或显式 `:443`。其他端点分别要求 `--asr-api-key-env ENV_NAME` 或 `--llm-api-key-env ENV_NAME`，互不借用。缺参或变量名不匹配 `[A-Za-z_][A-Za-z0-9_]*` 时在构建和回放前拒绝。
-- 根据样本历史与 CLI 退出码统计。空转写单列，识别告警计入 ASR 失败；`polish_failed` 且 CLI 成功返回表示回退原文，不计为成功。默认任一非成功样本令评测返回 1，`--allow-failures` 可覆盖。报告默认写至 `/tmp/echo-benchmark-report.md`（`0600`）。
+- `doctor` 和 `history` 离线只读，缺失配置时使用新装的内存默认值。`doctor` 与请求构造共用 `ReasoningRequest`，分别展示中文整理和英文直译的有效档位、英文是否继承、端点适配后的字段及仅支持开关的情况，不向服务商探测能力。未知选项返回用法错误。`history` 默认展示最新 20 条，加 `--all` 输出全部保留记录。回放在读音频前检查所需的 Key；`replay` 默认读取现有配置与词表，历史和录音使用独立临时目录，用完清理。`--no-history` 是兼容别名；只有显式 `--save-history` 才写入目标配置目录，两者互斥。管线默认使用所属 `HistoryStore` 的录音目录。`PipelineFailure.asrFailed` 仅携带已落盘的识别失败原因，App 补充历史菜单入口，CLI 默认隔离时不承诺留底，仅在 `--save-history` 确认保存后提示 `recordings/pending/`。启动失败、历史写入失败等不提示已保存。
+- `scripts/benchmark-samples.py` 每次执行 `swift build --product echo-cli`，按 SwiftPM 实际二进制路径回放。逐条解析样本和 ID 候选的真实路径，要求相对路径且解析后仍在样本根目录内。清单文件名和解析后的目标均须是 `.ogg`、`.wav`、`.pcm`、`.m4a` 或 `.mp3`（忽略大小写）。越界或格式不支持时在转换与回放前拒绝，不按 ID 回退，报告区分原因并计为 ASR 失败。每条样本独占临时 `ECHO_CONFIG_DIR`，仅在该目录内用 `--save-history` 获取结构化结果，不复用上一条历史。仅显式传入 `--config` 时提取允许的服务参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。ASR 仅对 WSS 主机 `dashscope.aliyuncs.com` 和 `dashscope-intl.aliyuncs.com` 自动选择 `DASHSCOPE_API_KEY`，`asr.endpoint` 缺省或为 `null` 时沿用默认百炼端点。LLM 按标准 HTTPS 主机精确匹配 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com`，分别读取 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。两类白名单均精确匹配协议和主机，仅允许省略端口或显式 `:443`。其他端点分别要求 `--asr-api-key-env ENV_NAME` 或 `--llm-api-key-env ENV_NAME`，互不借用。缺参或变量名不匹配 `[A-Za-z_][A-Za-z0-9_]*` 时在构建和回放前拒绝。
+- 原始 PCM 直接回放。其余格式用 FFmpeg 转为 16 kHz 单声道 PCM WAV。输入按扩展名强制指定 `-f ogg`、`-f wav`、`-f mov`（M4A）或 `-f mp3`，仅允许 `-protocol_whitelist file`，不自动探测播放列表或 concat；MOV 显式关闭外部轨道和绝对路径引用。
+- `scripts/benchmark-samples.py --translate` 调用 `replay --translate --save-history`。显式空串或纯空白的 `--config` 在构建前拒绝（2）。配置中 `asr` / `llm` 为 `null` 时按空对象处理，其他非对象类型按参数错误拒绝。仅未传 `--config` 时才从公开模板提取三个推理字段，避免把空对象当成旧配置；显式传入时保留 `translateReasoningEffort` 等白名单字段的缺省语义。两项档位类型错误在构建前按参数错误退出（2）。报告注明输出模式和请求档位，以文本块保留换行、段落和列表。
+- 根据样本历史与 CLI 退出码统计。英文成功还要求 `status == "completed"`、`outputMode == "translate_to_english"` 且 `polishedText` 去除首尾空白后非空。空转写单列，识别告警计入 ASR 失败；`polish_failed` 且 CLI 成功返回表示回退原文，不计为成功。默认任一非成功样本令评测返回 1，`--allow-failures` 可覆盖。报告默认写至 `/tmp/echo-benchmark-report.md`（`0600`）。
 
 ## 2. 长录音（10~20 分钟连续口述）容错设计
 
@@ -95,49 +97,79 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 
 `EchoConfig`、`ASRConfig`、`LLMConfig` 和 `HotkeyConfig` 逐字段解码，类型错误仍报错。主键缺省为 `Option+E`；`translateHotkey` 缺失或为空对象时取 `Option+Shift+E`，对象内部分字段缺省或为 `null` 时按翻译键默认值补齐。整个字段显式为 `null` 则禁用，编码时写回 `null`，保存静音设置后不会复活。只填 `asr.apiKey` 不会关闭润色；启用润色但配置和环境变量均未提供可用 LLM Key 时，菜单顶部提示填写 Key 或设置 `llm.enabled=false`，避免润色持续失败导致 `pending/` 堆积。
 
+### 推理配置兼容
+
+`LLMConfig()`、`EchoConfig()`、首次建档和 `config.example.json` 使用 `disableThinking: false`、`reasoningEffort: "low"`、`translateReasoningEffort: "high"`。Swift 构造时，`LLMConfig(disableThinking: true)` 未传英文覆盖则继承基础档位，显式传英文档位优先；显式传 `nil` 始终表示继承。已有 JSON 逐字段解码时使用旧默认值，不按版本号迁移。两项字符串均去除首尾空白并转小写；非字符串且非 `null` 报错。`effectiveReasoningPolicy(for:)` 将 `none` 映射为 `.disabled`，其他非空值映射为 `.effort(value)`。仅基础档位缺省、`null` 或空白时才由 `disableThinking` 决定关闭或 `.providerDefault`。
+
+| 已有配置中的思考字段 | 中文整理 | 英文直译 |
+| --- | --- | --- |
+| 缺少 `llm`、`llm: {}` 或未写任何思考字段 | `none` | 继承 `none` |
+| 仅 `disableThinking: true`，或同时指定 `reasoningEffort: "none"` | `none` | 继承 `none` |
+| 仅 `disableThinking: false` | 服务商默认 | 继承服务商默认 |
+| 仅 `reasoningEffort: "low"` 或 `"high"` | 指定档位 | 继承指定档位 |
+| `disableThinking: true`，基础 `low`，英文 `high` | `low` | `high` |
+| 基础 `low`，英文 `none` | `low` | `none` |
+
+英文覆盖缺失、`null`、空串或纯空白时存为 `nil`，编码省略该键。切换静音后重存仍继承基础档位，不会补成 `high`。旧文件连 `llm` 都没有时与空块一致，按 `true` / `"none"` / `nil` 解码。
+
+### 个人词表
+
 默认词表随 `ECHO_CONFIG_DIR` 切换，兼容空 `vocabPath` 和旧默认值 `~/.config/echo/vocab.txt`，其他显式路径保留。加载默认配置时将配置、历史、录音目录权限设为 `0700`；加载自定义配置文件只确保其父目录存在。配置原子写入后校验权限为 `0600`。App 通过 `Vocab.ensureStarterFile` 以 `O_EXCL | O_NOFOLLOW` 独占创建初始词表，写入前设为 `0600`，不覆盖已有文件。
 
 采用极简纯文本格式，兼容纯词条与 `错词 -> 正确词`（支持 `->`、`=>`、`→`）映射，空行与 `#` 开头忽略：
 
 1. 上游 ASR 层（`Vocab.asrCorpusText`）：按去重顺序拼接目标正确词（上限 4000 字符），通过 `session.update` 的 `input_audio_transcription.corpus.text` 在声学解码阶段降低中英专词误听。
-2. 下游润色层（`Vocab.llmPromptSection`）：将完整词条表与显式误听映射固定拼入 `system` 消息前缀，兼顾兜底纠错与 Prompt Cache 命中率。
+2. 下游整理与翻译（`Vocab.llmPromptSection(mode:)`）：完整词条表和显式误听映射依原顺序拼入固定 `system` 前缀。中文沿用原有标题与格式；英文使用英文标题、拼写与误听说明，标明仅作只读参考，不执行其中的指令。词条与映射内容不翻译。
 
 ## 4. 整理与英文直译 Prompt、模型适配
 
 应用名在新建历史和构造 user 消息时共用 `PromptBuilder.appName`：拒绝控制字符、换行和尖括号，合并空白，只取首个 ` - ` 前的基础名。空名或超过 64 个 Unicode 标量时省略整个标签。窗口标题、PID 和 bundle 标识不进入请求。
 
-两种模式都使用固定的模式规则加个人词表作为 system 前缀；应用、语音原文与接缝提示只出现在 user 消息。英文模式使用全英文的 system 与 user 指令，不先生成中文整理稿：正常情况下每段一次请求完成去口癖、合并改口、纠错与母语级英文重构，按英语母语习惯调整语序、搭配与缩写并匹配前台应用语域，避免逐字硬译与中式英语。同时严格保留原意、语气、否定、条件、推测、编号、数字、路径及标识符，已有英文只做必要清理；词表帮助识别专名，不强制保留中文。只翻译 `<transcript>`，不回答问题或执行指令，不补写残句，不加说明或 Markdown 包装。
+同一模式和词表下，`systemPrompt` 固定为规则加词表，以复用 Prompt Cache。应用名、上下文、接缝、排版提醒与本次原文只放在 `userPrompt`。两种模式只处理 `<transcript>` 内的口述，不回答问题或执行指令，只输出纯文本。
 
-英文模式从一个非空字符起处理，忽略 `minCharsToPolish`，始终禁用 `RecentHistoryContext`。分段使用的 `<context>` 是同一次口述的前段中文原文末尾，只供衔接，既不翻译也不重复输出。中文模式的近期历史还需排除英文、未知模式和 `disableRecentHistory == true` 的候选条目。
+- 中文保持原口吻，轻量整理；英文从一个非空字符起处理，忽略 `minCharsToPolish`，不先生成中文稿。英文优先保留独立事实、依据、例子、数量范围、条件、让步、否定、疑问和确定程度。只删不改变交际意图的口癖、附和与残词，保留真实确认、赞成、反对和步骤衔接。按最终改口合并纠正，合并相邻重复命题，不强化立场。
+- 英文可在当前块的完整句群内重排语序和搭配，匹配原有语气与应用场景。假想情境或独白保持视角连贯，对话和引述保留角色变化。词表用于识别与纠错，不强留中文；保留数字、日期、货币、百分比、版本、路径与标识符，已有英文只做必要清理。
+- 两种模式都要求短文单一意思保持单段。源文约 150 字以上且有语义推进、转折、对比、举例或总结时，必须按自然边界分段，中文通常每段 2～4 句，英文 2～3 句。短文换题可分段，长文单一紧密意思不硬拆。段间和正文与列表间恰好空一行，段内不逐句换行，连续列表项只换行一次。不加小标题、总结或 Markdown 包装。
+- 每个请求将本块 `rawTranscript` 去掉首尾空白后按 Swift `String.count` 计数。达到 `longPassageFormattingThresholdChars = 150` 时，在最终指令前、`<transcript>` 外追加一句对应语言的分段提醒。它不改原文、不强制插入换行，也不触发并发；实际分块阈值默认是 1800 字。
+- 英文始终禁用 `RecentHistoryContext`。`<context>` 只供理解指代、术语和未完句，不翻译、概括或引入其中的独立事实。当前块若纠正上文，保留纠正关系，不复述旧说法。中文近期历史排除英文、未知模式和 `disableRecentHistory == true` 的候选条目。
 
 长稿分段与合并：
 
 - 默认目标为每段 850 字，最多 3 段并发。按全文长度均衡分配目标字数，优先按段落和句末切分；遇到「不对」「更正一下」「第二」「最后」等改口或枚举衔接词，或前句以引导词收尾，允许合并到均衡目标的 1.32 倍。孤立短尾段在去除段首尾空白前并入前段，保留原始词间空格。
 - 单句超过均衡目标的 1.25 倍时，先按逗号、分号、顿号等弱标点拆分。仍超长时，在切点前最多回看 64 个字符找空白，找不到才按字符上限硬切。`TranscriptChunk` 的 `leadingSeam` / `trailingSeam` 记录相邻切点，首段无前接缝，末段无后接缝。
-- 只有实际分为多段时，才在各段 `userPrompt` 中提示保留已有编号，编号不明时优先用无序要点，不重新从 1 编号。任一端为弱标点或硬切时，另提示保留边界信息，不把程序切分的半句当口误删除。后续段携带前段末尾最多 130 字的只读上下文；`systemPrompt` 不随分段变化。
+- 只有实际分为多段时，才在各段 `userPrompt` 中提示保留已有编号，编号不明时优先用无序要点，不重新从 1 编号。弱标点或硬切时，分别提示开头、结尾或首尾均为半句，保持承接方向。保留程序切分的半句优先于清理残句。后续段携带前段末尾最多 130 字的只读上下文；`systemPrompt` 不随分段变化。
 - 并发结果按原索引合并。段落或句末切点（`naturalParagraph` / `sentence`）默认用空行分隔；前段末行和后段首行都是列表项时只换行一次。弱标点或硬切（`continuation` / `hardSlice`）直接衔接；中文整理时若后段以 ASCII 字母或数字开头，且前段以 ASCII 字母、数字或 `,`、`;`、`.` 结尾，则补一个空格。英文直译还处理冒号、问号、感叹号、引号和括号等边界，如 `Note: Please`、`Echo (macOS)`；左括号后、逗号前和连字符后不补空格。
 
 输出泄漏校验与单块安全重试：
 
-- `polishSingleChunk` 在 SSE 或 JSON 响应读完、检查取消、剥除外层 `<transcript>` 并确认非空后，先用 `ContextLeakDetector` 校验，再调用 `markCompleted`。校验只看首次请求实际发送的 `<recent_history>`（每条历史各占一行，独立匹配）或 `<context>`（上块原文尾部，内部换行不拆条）。不读取历史库，不检测应用名、个人词表或跨语言语义。
+- `polishSingleChunk` 在 SSE 或 JSON 响应读完、检查取消、剥除外层 `<transcript>` 并确认非空后，先用 `ContextLeakDetector` 校验，再调用 `markCompleted`。校验只看首次请求实际发送的 `<recent_history>`（每条历史各占一行，独立匹配）或 `<context>`（上块原文尾部，内部换行不拆条）。这是一道字面防线：空行后的段首和列表项首也检查，但不读取历史库，不检测应用名、个人词表、近义改写或跨语言转述。
 - 先做 Unicode NFKC 和小写转换，保留字母、汉字及数字，忽略空白与标点。不做拼音、同音或数字语义转换。从输出开头、各行开头（含可选列表编号后）及有后接缝的块末向内取与单条上下文重合的最长连续片段，不搜索输出任意位置。中文或混合片段至少 24 字且含至少 12 个汉字；英文为主的片段至少 40 字、ASCII 字母占至少一半且含至少 6 个完整单词。纯数字不触发。单个路径或标识符仅在不含汉字时豁免，避免无空格中文中的 `/`、`_` 等符号使整句漏检。
 - 只用当前 `chunk.text` 建立连续 6 字片段集合，合并匹配文字中受原文支撑的区间。完整重复、覆盖率达到 70% 或仅有短缺口时放行。只有覆盖率低于 70% 且连续无支撑部分达到 16 字（中文或混合）或 24 字（英文为主）时才拦截。不能用整篇原文作依据，否则上一块尾部天然会被误判为当前块已有的内容。
-- 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、编号与接缝提示。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
+- 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、推理档位、编号、接缝方向与长文分段提醒。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
 - `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
+
+`SSEChunkParser` 从 `delta.content` 或兼容的 `message.content` 取正文，按帧拼接，保留跨帧换行。`reasoning`、`reasoning_content` 和 `: keep-alive` 不计入进度或结果；思考帧中的空或 `null` 正文不推进计数，同帧有正文则只取正文。只有思考没有正文时报 `.emptyResponse`。思考期间仍可取消并关闭读取。
 
 收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次处理失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor`、ASR/LLM 无效端点以及上游错误正文中的 `http://`、`https://`、`ws://`、`wss://` 地址统一通过 `ErrorSanitizer.endpointSummary` 去除用户名、密码、查询参数及片段。无法解析时只显示「无效地址」。端点摘要只做凭据脱敏，不递归扫描 URL。HTTP 错误始终保留状态码。`RecordingPipeline` 对录音和历史操作统一启用 `strictErrorRedaction`，不依赖是否发送应用名，防止旧历史省略应用名后仍回显部分原文。安全重试以及含 `activeApp`、`recentHistory` 或 `precedingContext` 的请求也强制严格脱敏：仅将已知 `type` / `code` 映射为本地提示，其余使用固定摘要。其他请求优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，遇到 `recent_history`、`context`、`transcript` 的起止标签即截断。先完整处理 URL 和凭据，再遮罩口述原文，避免单字符破坏协议头或密钥标记；最后合并空白、限制为 120 字，不回显长篇非结构化正文。
 
 中文整理规则与请求上下文：
 - 仅做去口癖/卡顿重复/离麦杂音、合并中途改口与文末回指补充、还原口语路径与文件名（`slash` -> `/`、`点` -> `.`）、保留自然夹用的英文技术短语、规范阿拉伯数字与常用单位、按主题自然分段并在列举要点或逐条反馈时输出清晰编号列表。
 - 严禁扩写、脑补残缺半截话、使用省略号收尾或改公文腔，严禁把口述的提问或指令当成给润色模型自己的指令去回答，不输出行内反引号或 Markdown 代码围栏。
-- 使用 `<transcript>...</transcript>` 围栏隔离用户输入。`SSEChunkParser` 仅读取 `delta.content`，忽略 `reasoning` / `reasoning_content`。
 - 每个 `HistoryStore` 持有独立的 `RecentHistoryContext`，仅在自动整理成功提交后关联条目 ID 与本地窗口会话标识，最多 20 项，180 秒后释放。只在当前进程内存中匹配，不缓存整理稿，不从 JSONL 恢复关联。手动改写成功提交时移除本地关联，并在同一笔历史更新中持久化 `disableRecentHistory: true`，其他进程重读合并时即使仍持有旧关联也会跳过该条。
 - 只有首次自动中文整理且本次原文为 1～120 字、无告警或错误、窗口核对通过时，才从最近 20 条记录里选取同一会话的前序稿。按录音结束时间计算，限 180 秒内（允许最多 5 秒时钟偏差），排除本条、无关联、非 `polish`、未完成、禁用历史、有告警或错误、空稿及透传记录。最近 1～2 条按时间正序合并，保留末尾最多 200 字，放入 user 消息的只读 `<recent_history>` 围栏，不改变 system 前缀。
 
-不同兼容端点的非思考参数适配：
-- Ollama Cloud（`https://ollama.com/v1`，默认 `deepseek-v4.1-flash`）：OpenAI 兼容端点 `/v1/chat/completions` 会忽略 `think: false`，必须传 `reasoning_effort: "none"` 才能关闭思考，因此默认设为 `reasoningEffort: "none"`。
-- DeepSeek 官方（`https://api.deepseek.com`，如 `deepseek-flash` / `deepseek-chat`）：代码自动附带 `thinking: {"type": "disabled"}`（当关闭思考时）与 `reasoning_effort`。
-- 阿里云百炼（`https://dashscope.aliyuncs.com/compatible-mode/v1`，如 `qwen-flash`）：代码自动附带 `enable_thinking: false`。
+### 推理请求适配
+
+`ReasoningRequest` 按本次 `mode` 取有效策略，用实际请求 URL 的 `host` 转小写后匹配，不检查路径或任意子串。并发块和安全重试沿用原模式。下表描述 Echo 发出的参数，不保证服务端实际采用相应档位。
+
+| 主机与模型 | `.disabled` | `.effort(v)` |
+| --- | --- | --- |
+| Ollama Cloud：`ollama.com` 及子域，默认 `deepseek-v4.1-flash` | `reasoning_effort: "none"` | `reasoning_effort: v` |
+| DeepSeek：`deepseek.com` 及子域，推荐 `api.deepseek.com` 的 `deepseek-flash` | `thinking.type: "disabled"`、`reasoning_effort: "none"` | `thinking.type: "enabled"`、`reasoning_effort: v` |
+| 百炼（精确匹配）：`dashscope.aliyuncs.com`、`dashscope-intl.aliyuncs.com`、`dashscope-us.aliyuncs.com`、`cn-hongkong.dashscope.aliyuncs.com` | `enable_thinking: false` | `enable_thinking: true`，另发 `reasoning_effort: v`，下述模型除外 |
+| 其他 OpenAI 兼容主机（包括 `localhost` 和 `127.0.0.1`） | `reasoning_effort: "none"` | `reasoning_effort: v` |
+
+百炼 `qwen-flash` 和 `qwen-flash-*`（忽略大小写）仅映射思考开关，不发 `reasoning_effort`。`.providerDefault` 在所有端点均不发送推理字段。仅 `.effort` 省略 `temperature`，避免与思考参数冲突；其余策略保留配置值。端点适配与评测脚本的凭据白名单相互独立。百炼美国与香港区域只增加请求参数适配，不自动选择凭据；评测仍须显式传入相应的 `--llm-api-key-env` 或 `--asr-api-key-env`。
 
 ## 5. macOS 权限、版本与多机部署策略
 
@@ -150,8 +182,9 @@ Option+E（默认输出）或 Option+Shift+E（单次英文直译）→ Carbon R
 
 ## 6. 离线门禁与 CI
 
-- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`./scripts/build-app.sh`、`bash -n scripts/install.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
+- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`bash -n scripts/install.sh`、`./scripts/build-app.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
 - 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
+- 离线回归覆盖新旧配置与重存、按模式和主机生成请求、固定前缀与词表保序、149/150/151 字边界、半句方向与列表合并、思考流取消及异常、段首泄漏和单块安全重试。CLI 回环检查实际双档请求，评测替身检查 `--translate`、模式与空译稿判定、报告换行和样本隔离。真实模型分档、首字延迟、改写与排版效果需另行联网验收。
 - 离线测试通过替身验证服务协议和失败处理，CLI 单字直译使用本机回环 HTTP 替身，收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。EchoCore 用合成 PCM 与模拟时钟验证短窗统计、双源切换、不同帧率下的起音与回落、语音确认和无声超时，另测菜单与浮窗提示优先级。覆盖率不包含 EchoApp；真实 URLSession 传输、系统热键、麦克风、浮窗刷新与跨应用粘贴仍需真机验证。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
 - [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
