@@ -4,7 +4,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 
 按下快捷键即刻开麦，实时流式识别语音、自动去除口癖与中途改口、结合个人词表纠错，确认输入焦点未切换后直接粘贴上屏。
 
-如果你正在对比同类桌面语音输入工具，可以先看 [Echo vs Typeless 对比](docs/echo-vs-typeless.md) 与 [Echo vs 微信输入法 / 豆包输入法对比](docs/echo-vs-wechat-doubao.md)。
+如果你关心 Echo 的定位与取舍，或正在对比同类桌面语音输入工具，可以先看 [Echo 产品设计哲学](docs/philosophy.md)、[Echo vs Typeless 对比](docs/echo-vs-typeless.md) 与 [Echo vs 微信输入法 / 豆包输入法对比](docs/echo-vs-wechat-doubao.md)。
 
 ## 界面预览
 
@@ -257,6 +257,11 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 - 支持的修饰键（至少一个，可组合多个）：`option` / `alt`、`command` / `cmd`、`control` / `ctrl`、`shift`。
 - 保存后无需重启，空闲时打开菜单即可应用。两个组合相同时主热键优先，翻译热键停用。按键拼写无效或注册失败时尽量保留旧组合；以菜单顶部显示的实际热键和错误提示为准。
 
+Echo 坚持使用 Carbon 组合热键，坚决不霸占单键 `Fn`，也不申请输入监控权限（设计取舍详见 [docs/philosophy.md](docs/philosophy.md)）。
+
+- 纯键盘用户推荐：如果觉得默认 `Option+E` 手势偏紧，可以直接把主热键改成单手更顺手的 `Option+Space`（`{"hotkey": {"key": "space", "modifiers": ["option"]}}`），系统原生几乎不占用，也不影响日常打字。
+- 进阶玩法（外置可编程小键盘）：如果高频用语音指挥 AI Agent 干活，可以配一个几十元的可编程蓝牙小键盘（例如 KeySilk 二键小键盘）。把左键映射为 Echo 录音快捷键（如 `Option+E`），右键映射为 `Return`（回车）：按左键开麦说话、再按左键转写上屏、按右键直接提交给 Agent，全程不必碰传统全尺寸键盘。6 键或带旋钮版本还可顺手映射 `Shift+Enter` 换行、`Esc` 取消等常用操作。
+
 ### 个人词表（`vocab.txt`）
 
 点击菜单栏「打开词表 (vocab.txt)」即可编辑 `~/.config/echo/vocab.txt`，格式示例见 [vocab.example.txt](vocab.example.txt)：
@@ -375,6 +380,7 @@ git diff --check
 
 ## 延伸文档
 
+- [docs/philosophy.md](docs/philosophy.md)：Echo 的产品设计哲学、设备分工判断与知识工作者核心场景
 - [docs/echo-vs-typeless.md](docs/echo-vs-typeless.md)：Echo 与 Typeless 的架构、资源占用、隐私与使用方式对比
 - [docs/echo-vs-wechat-doubao.md](docs/echo-vs-wechat-doubao.md)：Echo 与微信输入法、豆包输入法的产品定位、隐私边界与可控性对比
 - [docs/design.md](docs/design.md)：系统架构、长录音容错、双层词表、润色 Prompt 边界与测试门禁设计

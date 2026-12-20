@@ -5,15 +5,18 @@ Echo 是开源、极简的 macOS 原生菜单栏语音输入工具。
 
 ## 产品边界
 
-- 不做移动端、商业账号或计费、复杂浮窗、多模式输入法或情感分析。
+- 只服务单一 macOS 桌面重工作流与知识工作者，聚焦高频短句指挥 AI、长段连续口述写作与整理、中文口述直出地道英文（详见 `docs/philosophy.md`）。
+- 不做移动端或跨平台客户端，不做系统输入法（IME），不替换用户原有键盘。
+- 坚决不霸占单键 `Fn`，不做复杂浮窗、多模式输入法或情感分析。
 - 不引入本地重型 ASR/LLM 守护进程或可能串话的结果缓存。
-- 不内置任何默认 API Key 或云端中转服务，全部由用户在本地自行配置。
+- 本开源仓库不内置账号、计费、默认 API Key 或云端中转服务，全部由用户在本地自行配置。
 
 ## 文档职责
 
 | 文件 | 主责 |
 | --- | --- |
 | `README.md` | 面向新用户的上手安装、自签名、配置示例、CLI 联调与 CI 入口 |
+| `docs/philosophy.md` | 产品设计哲学、移动端与桌面端工作环境区分、知识工作者核心场景与产品取舍 |
 | `docs/echo-vs-typeless.md` | 与 Electron 语音输入工具（Typeless）的架构、资源占用与适用场景对比 |
 | `docs/echo-vs-wechat-doubao.md` | 与微信输入法、豆包输入法的产品定位、隐私边界、可控性与适用场景对比 |
 | `docs/design.md` | 模块边界、协议、时序、容错、参数与设计依据 |
@@ -28,7 +31,7 @@ Echo 是开源、极简的 macOS 原生菜单栏语音输入工具。
 
 1. 应用纯 Swift，使用 SwiftPM 和命令行打包。零第三方依赖，不建 Xcode 工程，纯 CommandLineTools 可完整编译测试。
 2. `EchoCore` 只依赖 Foundation，不引入 AppKit、Carbon、AVFoundation 或 CoreAudio。可测试的业务状态与算法留在核心库，平台资源生命周期由 `EchoApp` 管理。
-3. 全局热键使用 Carbon `RegisterEventHotKey`，不申请输入监控；浮窗使用非激活 `NSPanel`，不抢焦点。
+3. 全局热键使用 Carbon `RegisterEventHotKey`，不劫持单键 `Fn`，不申请输入监控；浮窗使用非激活 `NSPanel`，不抢焦点。
 4. 本地 WAV 保序增量写入 `recordings/pending/`，不等待网络。只有无告警且已完成的录音才转入顶层配额，清理不得进入 pending。
 5. ASR 原文成功落盘后才允许润色。历史写入须加跨进程锁并重读合并；失败必须报告，取消或迟到的重试不得覆盖成功稿。
 6. 会话资源有明确所有者，旧任务不得修改新会话。所有出口清理 tap 和临时热键，恢复静音。
