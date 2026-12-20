@@ -4,7 +4,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 
 按下快捷键即刻开麦，实时流式识别语音、自动去除口癖与中途改口、结合个人词表纠错，确认输入焦点未切换后直接粘贴上屏。
 
-如果你正在对比同类桌面语音输入工具，可以先看 [Echo vs Typeless 对比](docs/echo-vs-typeless.md)。
+如果你正在对比同类桌面语音输入工具，可以先看 [Echo vs Typeless 对比](docs/echo-vs-typeless.md) 与 [Echo vs 微信输入法 / 豆包输入法对比](docs/echo-vs-wechat-doubao.md)。
 
 ## 界面预览
 
@@ -351,6 +351,7 @@ git diff --check
 ## 延伸文档
 
 - [docs/echo-vs-typeless.md](docs/echo-vs-typeless.md)：Echo 与 Typeless 的架构、资源占用、隐私与使用方式对比
+- [docs/echo-vs-wechat-doubao.md](docs/echo-vs-wechat-doubao.md)：Echo 与微信输入法、豆包输入法的产品定位、隐私边界与可控性对比
 - [docs/design.md](docs/design.md)：系统架构、长录音容错、双层词表、润色 Prompt 边界与测试门禁设计
 - [TODO.md](TODO.md)：版本里程碑与真机验收清单
 - [AGENTS.md](AGENTS.md)：仓库工程边界与核心约束
