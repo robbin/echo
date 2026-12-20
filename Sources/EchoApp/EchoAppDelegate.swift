@@ -11,6 +11,15 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case starting
         case recording(startedAt: Date)
         case polishing
+
+        var gestureState: HotkeyGestureMachine.State {
+            switch self {
+            case .idle: return .idle
+            case .starting: return .starting
+            case .recording: return .recording
+            case .polishing: return .polishing
+            }
+        }
     }
 
     @MainActor
@@ -59,10 +68,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let overlay = WaveformOverlayController()
     private let audioMuteController = AudioMuteController()
-    private lazy var hotkeyManager = HotkeyManager { [weak self] key in self?.handleHotkey(key) }
+    private lazy var hotkeyManager = HotkeyManager { [weak self] key, kind, time in
+        self?.handleHotkey(key, kind: kind, at: time)
+    }
+    private var gestureMachine = HotkeyGestureMachine()
+    private var hotkeyPresentation = HotkeyPresentation(nil)
     private var defaultOutputMode: OutputMode = .polish
-    private var translateHotkeyError: String?
-    private var hotkeyError: String?
     private var configError: String?
     private var appliedConfigDate: Date?
 
@@ -114,7 +125,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             config = try ConfigLoader.load()
             configError = nil
             if case .idle = state {
-                applyHotkey()
+                gestureMachine.mode = config.hotkeyMode
+                let validated = ValidatedHotkeys(config)
+                let target = validated.registrationTarget(keeping: hotkeyManager.active)
+                let active = hotkeyManager.apply(target: target)
+                hotkeyPresentation = HotkeyPresentation(validated, active: active)
                 appliedConfigDate = modified
             }
             historyStore.updateRetention(
@@ -124,6 +139,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ensureDefaultVocabFile()
             return true
         } catch {
+            hotkeyPresentation = HotkeyPresentation(nil, active: hotkeyManager.active)
             configError = "读取配置失败：\(error.localizedDescription)"
             return false
         }
@@ -151,32 +167,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshConfigIfNeeded() {
         guard case .idle = state else { return }
         if appliedConfigDate == nil || appliedConfigDate != configModificationDate ||
-            configError != nil || hotkeyError != nil || translateHotkeyError != nil {
+            hotkeyPresentation.configError || hotkeyPresentation.primary.severity != .none ||
+            hotkeyPresentation.translate.severity != .none {
             reloadConfig()
         }
-    }
-
-    private func applyHotkey() {
-        let keys = ValidatedHotkeys(config)
-        let active = hotkeyManager.active
-        let primary = keys.primaryError == nil ? keys.target.primary : active.primary
-        var translate = keys.target.translate
-        var translateError = keys.translateError
-        if let error = translateError, error != .translationConflict {
-            translate = active.translate
-        }
-        // A preserved slot can introduce a collision not present in the parsed config.
-        if primary != nil && primary == translate {
-            translate = nil
-            translateError = .translationConflict
-        }
-        let failures = hotkeyManager.apply(primary: primary, translate: translate)
-        hotkeyError = keys.primaryError.map { "主热键：\($0.localizedDescription)" } ?? failures.primary
-        let validation = translateError.map {
-            $0 == .translationConflict ? $0.localizedDescription : "翻译热键：\($0.localizedDescription)"
-        }
-        let errors = [validation, failures.translate].compactMap { $0 }
-        translateHotkeyError = errors.isEmpty ? nil : errors.joined(separator: "；")
     }
 
     private var currentMode: OutputMode { activeSession?.outputMode ?? defaultOutputMode }
@@ -187,7 +181,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let modeLabel = english ? " EN" : ""
         switch state {
         case .idle:
-            let hasError = configError != nil || hotkeyError != nil || translateHotkeyError != nil || lastErrorText != nil
+            let hasError = hotkeyPresentation.showsWarningIcon || lastErrorText != nil
             let symbol = hasError ? "exclamationmark.triangle" : "waveform"
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Echo")
             button.title = modeLabel
@@ -227,6 +221,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func endSession(_ session: ActiveSession) {
         guard activeSession?.id == session.id else { return }
+        gestureMachine.reset()
         session.contextTask?.cancel()
         activeSession = nil
         state = .idle
@@ -266,18 +261,32 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
-    private func handleHotkey(_ key: NormalizedHotkey) {
-        switch state {
-        case .idle:
+    private func handleHotkey(_ key: NormalizedHotkey, kind: HotkeyEventKind, at time: UInt64) {
+        if kind == .pressed, case .idle = state {
             guard configurationReady() else { return }
-            guard let mode = resolveHotkeyOutputMode(for: key, in: hotkeyManager.active, defaultOutputMode: defaultOutputMode) else {
-                updateStatusBarAppearance()
-                return
-            }
+        }
+        // A reload may have removed the triggering key or transferred its role.
+        guard let mode = resolveHotkeyOutputMode(for: key, in: hotkeyManager.active, defaultOutputMode: defaultOutputMode) else {
+            updateStatusBarAppearance()
+            return
+        }
+
+        let action: HotkeyGestureMachine.Action
+        switch kind {
+        case .pressed:
+            action = gestureMachine.press(key, at: time, state: state.gestureState)
+        case .released:
+            action = gestureMachine.release(key, at: time, state: state.gestureState)
+        }
+        switch action {
+        case .start:
             startRecording(outputMode: mode)
-        case .recording:
+            if case .idle = state { gestureMachine.reset() }
+        case .stop:
             stopAndPolish()
-        case .starting, .polishing:
+        case .cancelStart:
+            cancelActiveSession()
+        case .none:
             break
         }
     }
@@ -556,6 +565,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancelActiveSession() {
         guard let session = activeSession else { return }
+        gestureMachine.reset()
         session.markStop()
         switch state {
         case .idle:
@@ -608,8 +618,6 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         menu.removeAllItems()
 
-        let active = hotkeyManager.active
-        let keys = [active.primary, active.translate].compactMap { $0?.displayName }.joined(separator: " / ")
         let mode = currentMode == .translateToEnglish ? "英文直译" : "中文整理"
         let statusTitle: String
         switch state {
@@ -623,10 +631,13 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
         }
+        func noteHotkeys(_ title: String, _ group: HotkeyPresentation.Group) {
+            note("\(title)：\(group.displayName)")
+            for message in group.messages { note("　\(message)") }
+        }
         note("\(statusTitle) · \(mode)")
-        let translationKey = active.translate?.displayName ?? (config.translateHotkey == nil ? "已关闭" : "未注册")
-        note("主热键：\(active.primary?.displayName ?? "未注册") · 英文直译：\(translationKey)")
-
+        noteHotkeys("录音热键", hotkeyPresentation.primary)
+        noteHotkeys("英文直译", hotkeyPresentation.translate)
         note("麦克风：\(AudioCapture.currentInputDeviceName())")
         let readiness = config.llm.translationReadinessError()
         if let warning = config.llm.missingKeyWarning() {
@@ -635,7 +646,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             note(readiness.localizedDescription)
         }
 
-        for err in [configError, hotkeyError, translateHotkeyError, lastErrorText].compactMap({ $0 }) {
+        for err in [configError, lastErrorText].compactMap({ $0 }) {
             note("最近提示：\(String(err.prefix(64)))")
         }
 
@@ -644,14 +655,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .idle:
             let english = defaultOutputMode == .translateToEnglish
             let label = english ? "开始录音（默认英文）" : "开始录音"
-            let startItem = NSMenuItem(title: label + (active.primary.map { " (\($0.displayName))" } ?? ""),
-                                       action: #selector(startDefaultRecording), keyEquivalent: "")
+            let startItem = NSMenuItem(title: label, action: #selector(startDefaultRecording), keyEquivalent: "")
             startItem.target = self
             startItem.isEnabled = !english || readiness == nil
             menu.addItem(startItem)
 
-            let translate = NSMenuItem(title: "开始英文直译录音" + (active.translate.map { " (\($0.displayName))" } ?? ""),
-                                       action: #selector(startTranslationRecording), keyEquivalent: "")
+            let translate = NSMenuItem(title: "开始英文直译录音", action: #selector(startTranslationRecording), keyEquivalent: "")
             translate.target = self
             translate.isEnabled = readiness == nil
             menu.addItem(translate)
@@ -659,8 +668,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addCancelItem("取消启动", to: menu)
         case .recording:
             let action = currentMode == .translateToEnglish ? "结束并翻译" : "结束并整理"
-            let stopItem = NSMenuItem(title: action + (keys.isEmpty ? "" : " (\(keys))"),
-                                      action: #selector(stopFromMenu(_:)), keyEquivalent: "")
+            let stopItem = NSMenuItem(title: action, action: #selector(stopFromMenu(_:)), keyEquivalent: "")
             stopItem.target = self
             stopItem.representedObject = activeSession?.id
             menu.addItem(stopItem)
@@ -703,6 +711,13 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         modeItem.state = defaultOutputMode == .translateToEnglish ? .on : .off
         modeItem.isEnabled = activeSession == nil
         menu.addItem(modeItem)
+
+        let hotkeyModeItem = NSMenuItem(title: "长按热键松手即停（短按仍为开关）",
+                                        action: #selector(toggleHotkeyMode), keyEquivalent: "")
+        hotkeyModeItem.target = self
+        hotkeyModeItem.state = config.hotkeyMode == .hybrid ? .on : .off
+        hotkeyModeItem.isEnabled = activeSession == nil
+        menu.addItem(hotkeyModeItem)
 
         let muteItem = NSMenuItem(title: "录音时自动静音背景声音", action: #selector(toggleMuteBackgroundAudio), keyEquivalent: "")
         muteItem.target = self
@@ -911,6 +926,29 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openConfigDirectory() {
         NSWorkspace.shared.open(EchoPaths.configDirectory)
+    }
+
+    @objc private func toggleHotkeyMode() {
+        guard case .idle = state else { return }
+        defer { updateStatusBarAppearance() }
+        guard reloadConfig() else {
+            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5, source: .menu)
+            return
+        }
+        let saveErrorPrefix = "保存热键模式失败："
+        var updated = config
+        updated.hotkeyMode = config.hotkeyMode == .hybrid ? .toggle : .hybrid
+        do {
+            try ConfigLoader.save(updated)
+            appliedConfigDate = configModificationDate
+            config = updated
+            gestureMachine.mode = config.hotkeyMode
+            if lastErrorText?.hasPrefix(saveErrorPrefix) == true { lastErrorText = nil }
+        } catch {
+            let message = saveErrorPrefix + error.localizedDescription
+            lastErrorText = message
+            overlay.showToast(message, isError: true, duration: 2.5, source: .menu)
+        }
     }
 
     @objc private func toggleMuteBackgroundAudio() {

@@ -24,14 +24,15 @@
     "chunkTargetChars": 850,
     "maxConcurrentChunks": 3
   },
-  "hotkey": {
-    "key": "e",
-    "modifiers": ["option"]
-  },
-  "translateHotkey": {
-    "key": "e",
-    "modifiers": ["option", "shift"]
-  },
+  "hotkeyMode": "hybrid",
+  "hotkey": [
+    {"key": "space", "modifiers": ["option"]},
+    {"key": "e", "modifiers": ["option"]}
+  ],
+  "translateHotkey": [
+    {"key": "space", "modifiers": ["option", "shift"]},
+    {"key": "e", "modifiers": ["option", "shift"]}
+  ],
   "vocabPath": "~/.config/echo/vocab.txt",
   "historyLimit": 1000,
   "keepAudioRecordings": 1000,

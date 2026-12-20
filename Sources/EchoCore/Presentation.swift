@@ -1,5 +1,69 @@
 import Foundation
 
+/// With no live registrations, doctor describes configuration only. A nil
+/// validation result means decoding failed; never echo raw configuration values.
+package struct HotkeyPresentation: Sendable {
+    package enum Severity: Sendable {
+        case none, soft, hard
+    }
+
+    package struct Group: Sendable {
+        package let displayName: String
+        package let messages: [String]
+        package let severity: Severity
+
+        fileprivate init(requested: [NormalizedHotkey], active: [NormalizedHotkey],
+                         peer: [NormalizedHotkey], issues: [ValidatedHotkeys.Issue], disabled: Bool = false) {
+            let live = Set(active)
+            let missing = requested.filter { !live.contains($0) }
+            let desired = Set(requested)
+            let retained = active.filter { !desired.contains($0) }
+            displayName = active.isEmpty ? (disabled ? "已关闭" : "未注册")
+                : active.map(\.displayName).joined(separator: " / ")
+
+            var messages = issues.map { issue in
+                guard let index = issue.index else { return "没有有效的主热键" }
+                let reason = issue.error == .translationConflict ? "与主热键冲突，已跳过" : "按键或修饰键无效"
+                return "第 \(index + 1) 项\(reason)"
+            }
+            for key in missing {
+                let reason = peer.contains(key) ? "与另一组生效热键冲突" : "未注册，可能被其他软件占用"
+                messages.append("\(key.displayName) \(reason)")
+            }
+            for key in retained {
+                messages.append("仍使用旧热键 \(key.displayName)")
+            }
+            self.messages = messages
+            let invalid = issues.contains { $0.error != .translationConflict }
+            let unavailable = disabled ? !active.isEmpty : desired.isDisjoint(with: live)
+            if invalid || unavailable {
+                severity = .hard
+            } else {
+                severity = messages.isEmpty ? .none : .soft
+            }
+        }
+    }
+
+    package let primary: Group
+    package let translate: Group
+    package let configError: Bool
+
+    package var showsWarningIcon: Bool {
+        configError || primary.severity == .hard || translate.severity == .hard
+    }
+
+    package init(_ validated: ValidatedHotkeys?, active: HotkeyGroups? = nil) {
+        configError = validated == nil
+        let requested = validated?.groups ?? active ?? ([], [])
+        let live = active ?? requested
+        primary = Group(requested: requested.primary, active: live.primary, peer: live.translate,
+                        issues: validated?.primaryIssues ?? [])
+        translate = Group(requested: requested.translate, active: live.translate, peer: live.primary,
+                          issues: validated?.translateIssues ?? [],
+                          disabled: requested.translate.isEmpty && validated?.translateIssues.isEmpty == true)
+    }
+}
+
 package enum ToastSource {
     case session
     case menu

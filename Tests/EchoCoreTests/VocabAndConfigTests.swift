@@ -63,18 +63,21 @@ extension TestRunner {
         await runTest("translationHotkeyDefaultsNullAndRoundTrip") {
             let url = root.appendingPathComponent("translation-config.json")
             let standard = HotkeyConfig(key: "e", modifiers: ["option", "shift"])
-            let cases: [(String, HotkeyConfig?)] = [
-                ("{}", standard),
+            let cases: [(String, [HotkeyConfig]?)] = [
+                ("{}", [HotkeyConfig(key: "space", modifiers: standard.modifiers), standard]),
                 (#"{"translateHotkey":null}"#, nil),
-                (#"{"translateHotkey":{}}"#, standard),
-                (#"{"translateHotkey":{"key":"r"}}"#, HotkeyConfig(key: "r", modifiers: standard.modifiers)),
-                (#"{"translateHotkey":{"modifiers":["cmd"]}}"#, HotkeyConfig(key: "e", modifiers: ["cmd"]))
+                (#"{"translateHotkey":[]}"#, nil),
+                (#"{"translateHotkey":{}}"#, [standard]),
+                (#"{"translateHotkey":{"key":"r"}}"#, [HotkeyConfig(key: "r", modifiers: standard.modifiers)]),
+                (#"{"translateHotkey":{"modifiers":["cmd"]}}"#, [HotkeyConfig(key: "e", modifiers: ["cmd"])])
             ]
             for (json, expected) in cases {
                 try Data(json.utf8).write(to: url)
                 var config = try ConfigLoader.load(from: url)
-                try expect(config.translateHotkey == expected && config.hotkey == HotkeyConfig(), "mixed shortcut defaults")
+                try expect(config.translateHotkey == expected && config.hotkey == HotkeyConfig.primaryDefaults,
+                           "mixed shortcut defaults")
                 config.muteBackgroundAudio.toggle()
+                config.hotkeyMode = .toggle
                 try ConfigLoader.save(config, to: url)
                 if expected == nil {
                     let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
@@ -82,7 +85,7 @@ extension TestRunner {
                 }
                 try expect(try ConfigLoader.load(from: url) == config, "saving mute setting changed shortcuts")
             }
-            for value in ["false", "[]", "42", #"{"key":42}"#, #"{"modifiers":"shift"}"#] {
+            for value in ["false", "[false]", "42", #"{"key":42}"#, #"{"modifiers":"shift"}"#] {
                 let data = Data(#"{"translateHotkey":\#(value)}"#.utf8)
                 do {
                     _ = try JSONDecoder().decode(EchoConfig.self, from: data)
@@ -92,22 +95,24 @@ extension TestRunner {
         }
 
         await runTest("dualHotkeyValidationPreservesIndependentRoles") {
-            let legacy = #"{"hotkey":{"key":"E","modifiers":["SHIFT","alt","option"]}}"#
+            let legacy = #"{"hotkey":{"key":"E","modifiers":["SHIFT","alt","option"]},"translateHotkey":{}}"#
             let config = try JSONDecoder().decode(EchoConfig.self, from: Data(legacy.utf8))
             let conflict = ValidatedHotkeys(config)
-            try expect(conflict.primaryError == nil && conflict.target.primary?.displayName == "Option+Shift+E",
+            try expect(conflict.primaryIssues.isEmpty && conflict.groups.primary.map(\.displayName) == ["Option+Shift+E"],
                        "legacy primary lost priority")
-            try expect(conflict.target.translate == nil && conflict.translateError == .translationConflict &&
-                       conflict.translateError?.localizedDescription.contains("翻译热键与主热键相同") == true,
+            try expect(conflict.groups.translate.isEmpty && conflict.translateIssues.map(\.error) == [.translationConflict] &&
+                       conflict.translateIssues.first?.error.localizedDescription.contains("翻译热键与主热键相同") == true,
                        "aliases or order hid a conflict")
             let disabled = ValidatedHotkeys(EchoConfig(translateHotkey: nil))
-            try expect(disabled.target.translate == nil && disabled.translateError == nil, "disabled shortcut flagged")
-            let badPrimary = ValidatedHotkeys(EchoConfig(hotkey: HotkeyConfig(key: "bad")))
-            try expect(badPrimary.primaryError == .invalidKey("bad") && badPrimary.target.primary == nil &&
-                       badPrimary.target.translate?.displayName == "Option+Shift+E", "invalid primary blocked translation")
-            let badTranslation = ValidatedHotkeys(EchoConfig(translateHotkey: HotkeyConfig(modifiers: [])))
-            try expect(badTranslation.translateError == .missingModifiers && badTranslation.target.translate == nil &&
-                       badTranslation.target.primary?.displayName == "Option+E", "invalid translation blocked primary")
+            try expect(disabled.groups.translate.isEmpty && disabled.translateIssues.isEmpty, "disabled shortcut flagged")
+            let badPrimary = ValidatedHotkeys(EchoConfig(hotkey: [HotkeyConfig(key: "bad")]))
+            try expect(badPrimary.primaryIssues.map(\.error) == [.invalidKey("bad"), .noValidPrimary] &&
+                       badPrimary.groups.primary.isEmpty && badPrimary.groups.translate.count == 2,
+                       "invalid primary blocked translation")
+            let badTranslation = ValidatedHotkeys(EchoConfig(translateHotkey: [HotkeyConfig(modifiers: [])]))
+            try expect(badTranslation.translateIssues.map(\.error) == [.missingModifiers] &&
+                       badTranslation.groups.translate.isEmpty && badTranslation.groups.primary.count == 2,
+                       "invalid translation blocked primary")
         }
 
         await runTest("firstPhysicalPressUsesPostReloadRegistrations") {
@@ -115,47 +120,48 @@ extension TestRunner {
             let b = try NormalizedHotkey(.translationDefault)
             let c = try NormalizedHotkey(HotkeyConfig(key: "r"))
             let alias = try NormalizedHotkey(HotkeyConfig(key: "E", modifiers: ["SHIFT", "alt"]))
-            let swapped: HotkeyPair = (b, a)
+            let swapped: HotkeyGroups = ([b], [a])
             try expect(resolveHotkeyOutputMode(for: a, in: swapped, defaultOutputMode: .polish) == .translateToEnglish,
                        "old primary ignored its new translation role")
             try expect(resolveHotkeyOutputMode(for: alias, in: swapped, defaultOutputMode: .polish) == .polish,
                        "old translation shortcut ignored its new primary role")
             try expect(resolveHotkeyOutputMode(for: b, in: swapped, defaultOutputMode: .translateToEnglish) == .translateToEnglish,
                        "new primary ignored the in-memory English default")
-            let disabled = ValidatedHotkeys(EchoConfig(translateHotkey: nil)).target
+            let disabled = ValidatedHotkeys(EchoConfig(translateHotkey: nil)).groups
             try expect(resolveHotkeyOutputMode(for: b, in: disabled, defaultOutputMode: .translateToEnglish) == nil,
                        "disabled shortcut triggered one last session")
-            try expect(resolveHotkeyOutputMode(for: b, in: (a, c), defaultOutputMode: .polish) == nil &&
-                       resolveHotkeyOutputMode(for: a, in: (c, b), defaultOutputMode: .polish) == nil,
+            try expect(resolveHotkeyOutputMode(for: b, in: ([a], [c]), defaultOutputMode: .polish) == nil &&
+                       resolveHotkeyOutputMode(for: a, in: ([c], [b]), defaultOutputMode: .polish) == nil,
                        "replaced physical shortcut still active")
-            try expect(resolveHotkeyOutputMode(for: a, in: (nil, nil), defaultOutputMode: .polish) == nil &&
-                       resolveHotkeyOutputMode(for: b, in: (nil, b), defaultOutputMode: .polish) == .translateToEnglish,
+            try expect(resolveHotkeyOutputMode(for: a, in: ([], []), defaultOutputMode: .polish) == nil &&
+                       resolveHotkeyOutputMode(for: b, in: ([], [b]), defaultOutputMode: .polish) == .translateToEnglish,
                        "missing primary broke independent translation")
         }
 
-        await runTest("dualHotkeyReloadOrdersTransfersAndSwapsRoles") {
+        await runTest("singleBindingGroupsReuseSlotsAcrossReloads") {
             let a = try NormalizedHotkey(HotkeyConfig())
             let b = try NormalizedHotkey(.translationDefault)
             let c = try NormalizedHotkey(HotkeyConfig(key: "r"))
-            let current: HotkeyPair = (a, b)
-            let cases: [(HotkeyPair, [HotkeyChange])] = [
-                ((a, b), []),
-                ((a, nil), [.unregister(.translateToEnglish)]),
-                ((c, b), [.register(.polish, c)]),
-                ((a, c), [.register(.translateToEnglish, c)]),
-                ((b, nil), [.unregister(.translateToEnglish), .register(.polish, b)]),
-                ((b, c), [.unregister(.translateToEnglish), .register(.polish, b), .register(.translateToEnglish, c)]),
-                ((c, a), [.unregister(.polish), .register(.polish, c), .register(.translateToEnglish, a)]),
-                ((b, a), [.swapRoles]),
-                ((a, a), [.unregister(.translateToEnglish)])
+            let current: HotkeyGroups = ([a], [b])
+            let cases: [(HotkeyGroups, [NormalizedHotkey], [NormalizedHotkey])] = [
+                (([a], [b]), [], []),
+                (([a], []), [], [b]),
+                (([c], [b]), [c], [a]),
+                (([a], [c]), [c], [b]),
+                (([b], []), [], [a]),
+                (([b], [c]), [c], [a]),
+                (([c], [a]), [c], [b]),
+                (([b], [a]), [], []),
+                (([], []), [], [a, b])
             ]
-            for (target, expected) in cases {
-                try expect(HotkeyChange.plan(from: current, to: target) == expected, "wrong reload plan: \(target)")
+            for (target, additions, removals) in cases {
+                let plan = HotkeyChange.plan(from: current, to: target)
+                let applied = plan.commit(registered: Set(additions))
+                try expect(plan.register == additions && applied.unregister == removals && applied.active == target,
+                           "wrong reload plan: \(target)")
             }
-            try expect(HotkeyChange.plan(from: (a, nil), to: current) == [.register(.translateToEnglish, b)],
-                       "adding translation disturbed primary")
-            try expect(HotkeyChange.plan(from: (nil, b), to: current) == [.register(.polish, a)],
-                       "adding primary disturbed translation")
+            try expect(HotkeyChange.plan(from: ([a], []), to: current).register == [b], "adding translation disturbed primary")
+            try expect(HotkeyChange.plan(from: ([], [b]), to: current).register == [a], "adding primary disturbed translation")
         }
 
         await runTest("hotkeyRejectsInvalidCombinations") {
@@ -392,13 +398,13 @@ extension TestRunner {
 
         await runTest("partialConfigPreservesDefaultsAndExplicitThinking") {
             let decoder = JSONDecoder()
-            let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{},"hotkey":{}}"#.utf8))
+            let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{}}"#.utf8))
             let legacy = LLMConfig(disableThinking: true, reasoningEffort: "none", translateReasoningEffort: nil)
             try expect(omitted == EchoConfig(llm: legacy), "missing LLM block or empty ASR/hotkey lost defaults")
             let fields = #"{"asr":{"apiKey":"fixture","vadThreshold":0.3},"hotkey":{"key":"r"}}"#
             let customFields = try decoder.decode(EchoConfig.self, from: Data(fields.utf8))
             try expect(customFields.asr == ASRConfig(apiKey: "fixture", vadThreshold: 0.3), "partial ASR mismatch")
-            try expect(customFields.hotkey == HotkeyConfig(key: "r"), "missing default modifiers")
+            try expect(customFields.hotkey == [HotkeyConfig(key: "r")], "missing default modifiers")
             let modifiers = try decoder.decode(HotkeyConfig.self, from: Data(#"{"modifiers":["shift"]}"#.utf8))
             try expect(modifiers == HotkeyConfig(modifiers: ["shift"]), "missing default key")
             for invalid in [#"{"asr":{"vadSilenceMs":"bad"}}"#, #"{"hotkey":{"modifiers":"option"}}"#] {
@@ -424,7 +430,8 @@ extension TestRunner {
                        !defaults.translationInheritsReasoningEffort, "fresh modes not independent")
             let example = URL(fileURLWithPath: "config.example.json")
             let config = try JSONDecoder().decode(EchoConfig.self, from: Data(contentsOf: example))
-            try expect(config.llm == defaults && EchoConfig().llm == defaults, "example differs from new install")
+            try expect(config == EchoConfig(vocabPath: "~/.config/echo/vocab.txt") && config.llm == defaults,
+                       "example differs from new install")
             try withConfigDirectory(root.appendingPathComponent("new-install")) {
                 try expect(try ConfigLoader.load().llm == defaults, "initial load used legacy defaults")
                 try expect(try ConfigLoader.readIfPresent()?.llm == defaults, "first save lost translation effort")
@@ -544,6 +551,8 @@ extension TestRunner {
             }
             """
             let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
+            try expect(decoded.hotkey == [HotkeyConfig()] && decoded.hotkeyMode == .hybrid,
+                       "legacy shortcut changed or extra binding added")
             try expect(decoded.interactionSounds == false, "interactionSounds should default to false")
             try expect(decoded.muteBackgroundAudio == true, "muteBackgroundAudio should default to true")
             try expect(decoded.llm.reasoningEffort == "none", "legacy disableThinking=true should default reasoningEffort to none")

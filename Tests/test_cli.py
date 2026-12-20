@@ -293,31 +293,59 @@ class CLITests(unittest.TestCase):
         self.assertNotIn("reasoning_effort=", result.stdout)
         self.assertEqual(list(self.config_dir.iterdir()), [self.config_dir / "config.json"])
 
+    def test_doctor_default_hotkey_groups_do_not_create_configuration(self):
+        result = subprocess.run([self.cli, "doctor"], env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("主热键：Option+Space / Option+E", lines)
+        self.assertIn("英文直译热键：Option+Shift+Space / Option+Shift+E", lines)
+        self.assertIn("热键模式：混合模式（短按开关 / 长按松手即停）", lines)
+        self.assertEqual(list(self.config_dir.iterdir()), [])
+
+    def test_doctor_hotkey_toggle_deduplication_and_partial_conflict(self):
+        self.config = {
+            "hotkeyMode": "toggle",
+            "hotkey": [{"key": "e"}, {"key": "E", "modifiers": ["ALT"]}, {"key": "tab"}],
+            "translateHotkey": [{"key": "r"}, {"key": "TAB", "modifiers": ["option"]}, {"key": "e"}],
+        }
+        result = self.invoke("doctor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertIn("主热键：Option+E / Option+Tab", lines)
+        self.assertIn("英文直译热键：Option+Shift+R / Option+Shift+E（第 2 项与主热键冲突，已跳过）", lines)
+        self.assertIn("热键模式：点按开关", lines)
+        self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), self.config)
+
     def test_doctor_reports_independent_hotkeys_and_translation_readiness(self):
         self.config = {"hotkey": {"key": "E", "modifiers": ["ALT"]},
                        "llm": {"enabled": False, "apiKey": "local-fixture"}}
         default = self.invoke("doctor")
         self.assertEqual(default.returncode, 0)
-        self.assertIn("主热键：已启用 Option+E", default.stdout)
-        self.assertIn("翻译热键：已启用 Option+Shift+E", default.stdout)
+        self.assertIn("主热键：Option+E", default.stdout.splitlines())
+        self.assertIn("英文直译热键：Option+Shift+Space / Option+Shift+E", default.stdout.splitlines())
+        self.assertIn("热键模式：混合模式（短按开关 / 长按松手即停）", default.stdout.splitlines())
         self.assertIn("llm.enabled", default.stdout)
         self.assertNotIn("local-fixture", default.stdout + default.stderr)
         self.config["llm"]["enabled"] = True
-        for key, expected in [(None, "已关闭"), ({"key": "R"}, "已启用 Option+Shift+R"),
-                              ({"modifiers": ["option", "alt"]}, "与主热键冲突"),
-                              ({"key": "local-fixture"}, "无效"), ({"modifiers": []}, "无效")]:
+        for key, expected in [
+            (None, "已关闭"), ([], "已关闭"), ({"key": "R"}, "Option+Shift+R"),
+            ({"modifiers": ["option", "alt"]}, "未注册（第 1 项与主热键冲突，已跳过）"),
+            ({"key": "local-fixture"}, "未注册（第 1 项按键或修饰键无效）"),
+            ({"modifiers": []}, "未注册（第 1 项按键或修饰键无效）"),
+        ]:
             with self.subTest(expected=expected):
                 self.config["translateHotkey"] = key
                 result = self.invoke("doctor")
                 self.assertEqual(result.returncode, 0)
-                self.assertIn("主热键：已启用 Option+E", result.stdout)
-                self.assertIn("翻译热键：" + expected, result.stdout)
+                self.assertIn("主热键：Option+E", result.stdout.splitlines())
+                self.assertIn("英文直译热键：" + expected, result.stdout.splitlines())
                 self.assertIn("英文翻译：已就绪", result.stdout)
                 self.assertNotIn("local-fixture", result.stdout + result.stderr)
         self.config = {"hotkey": {"key": "bogus"}}
         result = self.invoke("doctor")
-        self.assertIn("主热键：无效", result.stdout)
-        self.assertIn("翻译热键：已启用 Option+Shift+E", result.stdout)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("主热键：未注册（第 1 项按键或修饰键无效；没有有效的主热键）", result.stdout.splitlines())
+        self.assertIn("英文直译热键：Option+Shift+Space / Option+Shift+E", result.stdout.splitlines())
         self.assertIn("llm.apiKey", result.stdout)
 
     def test_doctor_redacts_path_credentials(self):
