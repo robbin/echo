@@ -86,6 +86,7 @@ final class TestRunner {
 
         // Run serially: configuration tests temporarily change the process environment.
         await vocabAndConfigTests()
+        await hotkeyTests()
         await audioAndHistoryTests()
         await waveformMeterTests()
         await polisherTests()

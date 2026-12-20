@@ -73,14 +73,14 @@ struct EchoCLI {
         print("中文整理：\(ReasoningRequest(config: config.llm, mode: .polish).summary)")
         print("英文直译：\(ReasoningRequest(config: config.llm, mode: .translateToEnglish).summary) · \(inheritance)")
         print("LLM Key：\(llmKey.isEmpty ? "未配置（请填 config.json llm.apiKey 或环境变量 \(config.llm.apiKeyEnv)）" : "已配置（长度 \(llmKey.count)）")")
-        let keys = ValidatedHotkeys(config)
-        func describe(_ key: NormalizedHotkey?, error: HotkeyValidationError?) -> String {
-            if error == .translationConflict { return "与主热键冲突，未启用" }
-            if error != nil { return "无效，请检查按键和修饰键" }
-            return key.map { "已启用 \($0.displayName)" } ?? "已关闭"
+        let keys = HotkeyPresentation(ValidatedHotkeys(config))
+        func describe(_ group: HotkeyPresentation.Group) -> String {
+            guard !group.messages.isEmpty else { return group.displayName }
+            return "\(group.displayName)（\(group.messages.joined(separator: "；"))）"
         }
-        print("主热键：\(describe(keys.target.primary, error: keys.primaryError))")
-        print("翻译热键：\(describe(keys.target.translate, error: keys.translateError))")
+        print("主热键：\(describe(keys.primary))")
+        print("英文直译热键：\(describe(keys.translate))")
+        print("热键模式：\(config.hotkeyMode == .hybrid ? "混合模式（短按开关 / 长按松手即停）" : "点按开关")")
         print("英文翻译：\(config.llm.translationReadinessError()?.localizedDescription ?? "已就绪")")
     }
 

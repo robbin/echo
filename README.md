@@ -16,7 +16,8 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 ## 核心特点
 
 - 纯 Swift 原生轻量：直接基于 AppKit、Foundation、AVAudioEngine 与 Carbon 构建，零外部包依赖，内存与电量开销极低。
-- 中文口述，直接输出英文：按 `Option+Shift+E` 开始英文直译。Echo 保留识别原文，直接生成英文，不先生成中文整理稿。通常每段调用一次 LLM；检测到疑似上文重复时，仅对异常段重试一次。
+- 两种录音手势：默认用 `Option+Space` 或 `Option+E`。长段口述可以短按开始、再按结束；一两句短指令可以按住说话，松手即停。
+- 中文口述，直接输出英文：按 `Option+Shift+Space` 或 `Option+Shift+E` 开始英文直译。Echo 保留识别原文，直接生成英文，不先生成中文整理稿。通常每段调用一次 LLM；检测到疑似上文重复时，仅对异常段重试一次。
 - 不抢焦点、不污染剪贴板：非激活浮窗胶囊展示实时声波与处理进度；自动粘贴前复核前台应用 PID，并为临时剪贴板打上瞬态标记（避免污染 Raycast、Paste、Maccy、Alfred 等剪贴板历史），粘贴后自动恢复原剪贴板内容。
 - 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再整理或翻译；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发处理，合并时保留列表衔接和英文词间空格。录音或处理时可在菜单或胶囊中取消；临时热键注册成功时也可按 `Esc`。
 - 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
@@ -104,15 +105,18 @@ chmod 600 ~/.config/echo/config.json
 
 ### 第四步：授予权限并开始使用
 
-1. 首次按下 `Option+E`（默认快捷键）时，macOS 会请求「麦克风」权限，点击允许。
+1. 首次使用时，短按 `Option+Space` 或 `Option+E`，在 macOS 的「麦克风」权限提示中点击允许。
 2. 如需识别完成后自动粘贴上屏，点击菜单栏里的「开启辅助功能权限」，在「系统设置 -> 隐私与安全性 -> 辅助功能」中勾选 Echo。未开启辅助功能权限时，Echo 仍可正常识别并自动复制到剪贴板，手动按 `Cmd+V` 粘贴即可。
-3. 使用方式：按一次 `Option+E` 开始说话，说完再按一次 `Option+E` 结束并上屏。录音时可点胶囊的取消按钮；菜单标有 `(Esc)` 时也可按 `Esc`。处理时取消不会丢失已保存的原文。录音或整理时从「最近记录」复制，剪贴板仍会更新，提示不会遮住声波或进度。
+3. 默认开启混合模式。短按一下，松手后继续录音，说完再按任一录音热键结束。也可以按住说话，长按满 400 毫秒后松手即停。如果此时录音还在启动，松手会取消本次启动。
+4. 只想点按开关？空闲时在菜单中取消勾选「长按热键松手即停（短按仍为开关）」。设置会保存，重启后仍然有效。
+
+录音时可点胶囊的取消按钮；菜单标有 `(Esc)` 时也可按 `Esc`。处理时取消不会丢失已保存的原文。录音或整理时从「最近记录」复制，剪贴板仍会更新，提示不会遮住声波或进度。
 
 ### 中文口述，输出英文
 
 1. 在 `config.json` 中开启 `llm.enabled` 并配置 LLM Key。未就绪时，菜单会显示原因，英文录音不会启动麦克风或 ASR。
-2. 单次翻译：按 `Option+Shift+E` 或选择「开始英文直译录音」。看到菜单栏和录音胶囊的 `EN` 后说中文。说完按任一录音热键结束，或选择「结束并翻译」。输出模式在启动时锁定，停录按哪个键都不会改变它。
-3. 连续翻译：空闲时勾选「默认输出为英文（重启后恢复中文）」，之后主热键 `Option+E` 也会启动英文直译。取消勾选即恢复中文。此开关只在内存中生效，不写入配置文件。
+2. 单次翻译：按 `Option+Shift+Space` / `Option+Shift+E`，或选择「开始英文直译录音」。看到菜单栏和录音胶囊的 `EN` 后说中文。录音热键的短按和长按规则同上，也可以在菜单选择「结束并翻译」。输出模式在启动时锁定，停录按哪个键都不会改变它。
+3. 连续翻译：空闲时勾选「默认输出为英文（重启后恢复中文）」，之后两个默认主热键 `Option+Space` / `Option+E` 都会启动英文直译。取消勾选即恢复中文。此开关只在内存中生效，不写入配置文件。
 
 英文直译不受短句阈值限制。翻译失败时不会把中文当作译文粘贴或复制；已保存的原文可在「最近记录」找回，录音留在 `recordings/pending/`。中文整理失败时仍按 `fallbackToRawOnPolishError` 决定是否输出原文，并明确提示回退。
 
@@ -151,7 +155,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ## 配置说明
 
-配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层及 `asr`、`llm`、`hotkey`、`translateHotkey` 都可以只填要修改的字段。缺省或 `null` 通常使用默认值；`translateHotkey: null` 会关闭翻译热键，推理档位按下方兼容规则处理。类型错误仍会报错。例如 `{"hotkey":{"key":"r"}}` 使用默认修饰键，对应 `Option+R`。
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层、`asr`、`llm` 及每个热键对象都可以只填要修改的字段。缺省或 `null` 通常使用默认值；`translateHotkey` 设为 `null` 或 `[]` 会关闭翻译热键，推理档位按下方兼容规则处理。类型错误仍会报错。
 
 新安装默认请求中文整理 `low`、英文直译 `high`。升级不会自动改写已有配置或开启思考。旧文件没有英文档位时，英文继续沿用基础档位，切换静音重存也不会自动补上 `high`。如果连 `llm` 或所有思考字段都没有，两种模式仍按旧默认关闭思考。
 
@@ -227,8 +231,9 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `llm.minCharsToPolish` | `4` | 仅限制中文自动整理；手动重试和英文直译不受此限制 |
 | `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
 | `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
-| `hotkey.key` / `hotkey.modifiers` | `"e"` / `["option"]` | 全局快捷键配置，详见下文 |
-| `translateHotkey.key` / `translateHotkey.modifiers` | `"e"` / `["option", "shift"]` | 单次英文直译热键；整个 `translateHotkey` 设为 `null` 可关闭 |
+| `hotkeyMode` | `"hybrid"` | 短按开关，长按满 400 毫秒松手即停；`"toggle"` 仅点按开关 |
+| `hotkey` | `Option+Space` / `Option+E` | 主热键，按默认输出模式录音。接受热键对象数组或旧版单对象，`[]` 无效 |
+| `translateHotkey` | `Option+Shift+Space` / `Option+Shift+E` | 单次英文直译，接受数组或单对象。`null` 或 `[]` 关闭这组热键 |
 | `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |
 | `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 最多保留份数 |
 | `muteBackgroundAudio` | `true` | 录音期间自动静音默认输出设备，结束或取消后恢复原状态（也可在菜单栏一键切换） |
@@ -242,25 +247,31 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ### 自定义全局快捷键
 
-在 `config.json` 中分别设置主热键和单次翻译热键。下面的示例把主热键改为 `Command+Shift+Space`，翻译热键改为 `Option+Shift+R`：
+新装时两组热键都可并行使用，不必在键盘和小键盘之间切换配置。用 Mac 键盘时可以按 `Option+Space`。用 KeySilk 等可编程蓝牙小键盘时，可以把左键映射为 `Option+E`，右键映射为 `Return`，等文字上屏后再按右键提交。若小键盘只发送一次短按，用点按开关即可。
+
+以下是 `config.json` 中的默认热键设置。旧配置若只绑定了 `Option+E`，想同时使用空格键组合，可参照示例修改对应字段：
 
 ```json
 {
-  "hotkey": { "key": "space", "modifiers": ["command", "shift"] },
-  "translateHotkey": { "key": "r" }
+  "hotkeyMode": "hybrid",
+  "hotkey": [
+    { "key": "space", "modifiers": ["option"] },
+    { "key": "e", "modifiers": ["option"] }
+  ],
+  "translateHotkey": [
+    { "key": "space", "modifiers": ["option", "shift"] },
+    { "key": "e", "modifiers": ["option", "shift"] }
+  ]
 }
 ```
 
-- 旧配置缺少 `translateHotkey` 或填 `{}` 时，默认启用 `Option+Shift+E`。只填 `modifiers` 时按键默认为 `e`。要关闭翻译热键，请写 `"translateHotkey": null`，不要删除该字段。菜单入口仍可使用。
+- `hotkeyMode` 缺省或为 `null` 时使用 `"hybrid"`。改成 `"toggle"` 后，按一次开始、再按一次结束，松手不触发动作。
+- 每组可以写一个对象或对象数组。显式配置替换整组，不追加默认键。例如 `{"hotkey":{"key":"r"}}` 只绑定 `Option+R`。对象内缺省或为 `null` 的 `key` 补 `"e"`，`modifiers` 在主热键组补 `["option"]`，在翻译组补 `["option","shift"]`。
+- `hotkey` 缺省或为 `null` 时启用两个默认主热键，`[]` 会报错。省略 `translateHotkey` 会启用两个默认翻译热键；写 `null` 或 `[]` 才能关闭，菜单仍可启动英文直译。通过菜单保存设置时，启用的热键组写成数组，关闭的翻译组写成 `null`。
+- `key` 支持 `a`–`z`、`space`、`return`、`tab`。`modifiers` 至少包含一个修饰键：`option` / `alt`、`command` / `cmd`、`control` / `ctrl`、`shift`。Echo 只用 Carbon 组合热键，不占用单键 `Fn`，不申请输入监控权限（见[热键设计](docs/philosophy.md)）。
+- 同组重复组合只保留第一个。两组有重叠时主热键优先，只跳过冲突的翻译组合。按键或修饰键拼写错误会提示，不影响同组其他有效组合。
 
-- 支持的主键：`a`–`z`、`space`、`return`、`tab`。
-- 支持的修饰键（至少一个，可组合多个）：`option` / `alt`、`command` / `cmd`、`control` / `ctrl`、`shift`。
-- 保存后无需重启，空闲时打开菜单即可应用。两个组合相同时主热键优先，翻译热键停用。按键拼写无效或注册失败时尽量保留旧组合；以菜单顶部显示的实际热键和错误提示为准。
-
-Echo 坚持使用 Carbon 组合热键，坚决不霸占单键 `Fn`，也不申请输入监控权限（设计取舍详见 [docs/philosophy.md](docs/philosophy.md)）。
-
-- 纯键盘用户推荐：如果觉得默认 `Option+E` 手势偏紧，可以直接把主热键改成单手更顺手的 `Option+Space`（`{"hotkey": {"key": "space", "modifiers": ["option"]}}`），系统原生几乎不占用，也不影响日常打字。
-- 进阶玩法（外置可编程小键盘）：如果高频用语音指挥 AI Agent 干活，可以配一个几十元的可编程蓝牙小键盘（例如 KeySilk 二键小键盘）。把左键映射为 Echo 录音快捷键（如 `Option+E`），右键映射为 `Return`（回车）：按左键开麦说话、再按左键转写上屏、按右键直接提交给 Agent，全程不必碰传统全尺寸键盘。6 键或带旋钮版本还可顺手映射 `Shift+Enter` 换行、`Esc` 取消等常用操作。
+保存后无需重启，空闲时打开菜单即可查看实际生效的组合。例如 `Option+Space` 被占用但 `Option+E` 可用时，菜单会提示占用，状态栏不亮告警图标。启用的整组没有可用组合或配置有误时，状态栏会显示警告。更换热键失败时，Echo 会尽量保留旧组合。
 
 ### 个人词表（`vocab.txt`）
 
@@ -310,7 +321,9 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 
 ### 离线只读检查
 
-`doctor` 与 `history` 不联网，缺少配置时不创建目录；`doctor` 显示两组热键、英文翻译就绪状态、中文和英文各自的请求档位、英文是否继承以及实际发送的推理参数。它会标明百炼仅支持开关的情况，不探测系统热键占用或服务端能力。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
+`doctor` 与 `history` 不联网，缺少配置时不创建目录。`doctor` 列出主热键组和英文直译热键组、热键模式，并按条目提示无效组合和跨组冲突。它不探测系统热键占用，实际生效的组合以 App 菜单为准。
+
+`doctor` 还显示英文翻译就绪状态、中文和英文各自的请求档位、英文是否继承以及实际发送的推理参数。它会标明百炼仅支持开关的情况，不探测服务端能力。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
 
 ```bash
 swift run echo-cli doctor

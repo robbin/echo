@@ -182,6 +182,10 @@ public struct LLMConfig: Codable, Equatable, Sendable {
     }
 }
 
+public enum HotkeyMode: String, Codable, Equatable, Sendable {
+    case hybrid, toggle
+}
+
 public struct HotkeyConfig: Codable, Equatable, Sendable {
     public var key: String
     public var modifiers: [String]
@@ -192,6 +196,23 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
     }
 
     public static let translationDefault = HotkeyConfig(key: "e", modifiers: ["option", "shift"])
+
+    public static let primaryDefaults = [HotkeyConfig(key: "space"), HotkeyConfig()]
+    public static let translationDefaults = [
+        HotkeyConfig(key: "space", modifiers: translationDefault.modifiers), translationDefault
+    ]
+
+    // Explicit objects (including array elements) keep the legacy E and role-specific modifiers.
+    fileprivate static func decodeGroup(from decoder: Decoder, defaults: HotkeyConfig) throws -> [HotkeyConfig] {
+        guard var array = try? decoder.unkeyedContainer() else {
+            return [try HotkeyConfig(from: decoder, defaults: defaults)]
+        }
+        var keys: [HotkeyConfig] = []
+        while !array.isAtEnd {
+            keys.append(try HotkeyConfig(from: array.superDecoder(), defaults: defaults))
+        }
+        return keys
+    }
 
     public init(from decoder: Decoder) throws {
         try self.init(from: decoder, defaults: HotkeyConfig())
@@ -207,8 +228,13 @@ public struct HotkeyConfig: Codable, Equatable, Sendable {
 public struct EchoConfig: Codable, Equatable, Sendable {
     public var asr: ASRConfig
     public var llm: LLMConfig
-    public var hotkey: HotkeyConfig
-    public var translateHotkey: HotkeyConfig?
+    public var hotkeyMode: HotkeyMode
+    public var hotkey: [HotkeyConfig]
+    private var translationKeys: [HotkeyConfig]
+    public var translateHotkey: [HotkeyConfig]? {
+        get { translationKeys.isEmpty ? nil : translationKeys }
+        set { translationKeys = newValue ?? [] }
+    }
     public var vocabPath: String
     public var historyLimit: Int
     public var keepAudioRecordings: Int
@@ -218,15 +244,16 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public var muteBackgroundAudio: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case asr, llm, hotkey, translateHotkey, vocabPath, historyLimit, keepAudioRecordings
+        case asr, llm, hotkeyMode, hotkey, translateHotkey, vocabPath, historyLimit, keepAudioRecordings
         case pasteRestoreDelayMs, fallbackToRawOnPolishError, interactionSounds, muteBackgroundAudio
     }
 
     public init(
         asr: ASRConfig = ASRConfig(),
         llm: LLMConfig = LLMConfig(),
-        hotkey: HotkeyConfig = HotkeyConfig(),
-        translateHotkey: HotkeyConfig? = .translationDefault,
+        hotkeyMode: HotkeyMode = .hybrid,
+        hotkey: [HotkeyConfig] = HotkeyConfig.primaryDefaults,
+        translateHotkey: [HotkeyConfig]? = HotkeyConfig.translationDefaults,
         vocabPath: String = "",
         historyLimit: Int = 1000,
         keepAudioRecordings: Int = 1000,
@@ -237,8 +264,9 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     ) {
         self.asr = asr
         self.llm = llm
+        self.hotkeyMode = hotkeyMode
         self.hotkey = hotkey
-        self.translateHotkey = translateHotkey
+        translationKeys = translateHotkey ?? []
         self.vocabPath = vocabPath
         self.historyLimit = historyLimit
         self.keepAudioRecordings = keepAudioRecordings
@@ -253,13 +281,18 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         let defaults = EchoConfig()
         self.asr = try c.decodeIfPresent(ASRConfig.self, forKey: .asr) ?? defaults.asr
         self.llm = try c.decodeIfPresent(LLMConfig.self, forKey: .llm) ?? LLMConfig.legacyDefaults
-        self.hotkey = try c.decodeIfPresent(HotkeyConfig.self, forKey: .hotkey) ?? defaults.hotkey
-        if !c.contains(.translateHotkey) {
-            translateHotkey = defaults.translateHotkey
-        } else if try c.decodeNil(forKey: .translateHotkey) {
-            translateHotkey = nil
+        hotkeyMode = try c.decodeIfPresent(HotkeyMode.self, forKey: .hotkeyMode) ?? defaults.hotkeyMode
+        if try !c.contains(.hotkey) || c.decodeNil(forKey: .hotkey) {
+            hotkey = defaults.hotkey
         } else {
-            translateHotkey = try HotkeyConfig(from: c.superDecoder(forKey: .translateHotkey), defaults: .translationDefault)
+            hotkey = try HotkeyConfig.decodeGroup(from: c.superDecoder(forKey: .hotkey), defaults: HotkeyConfig())
+        }
+        if !c.contains(.translateHotkey) {
+            translationKeys = defaults.translationKeys
+        } else if try c.decodeNil(forKey: .translateHotkey) {
+            translationKeys = []
+        } else {
+            translationKeys = try HotkeyConfig.decodeGroup(from: c.superDecoder(forKey: .translateHotkey), defaults: .translationDefault)
         }
         self.vocabPath = try c.decodeIfPresent(String.self, forKey: .vocabPath) ?? defaults.vocabPath
         self.historyLimit = try c.decodeIfPresent(Int.self, forKey: .historyLimit) ?? defaults.historyLimit
@@ -274,13 +307,10 @@ public struct EchoConfig: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(asr, forKey: .asr)
         try c.encode(llm, forKey: .llm)
+        try c.encode(hotkeyMode, forKey: .hotkeyMode)
         try c.encode(hotkey, forKey: .hotkey)
-        if let translateHotkey {
-            try c.encode(translateHotkey, forKey: .translateHotkey)
-        } else {
-            // Omission enables the default shortcut on the next load.
-            try c.encodeNil(forKey: .translateHotkey)
-        }
+        // Encode nil as null: omission would enable the default group on reload.
+        try c.encode(translateHotkey, forKey: .translateHotkey)
         try c.encode(vocabPath, forKey: .vocabPath)
         try c.encode(historyLimit, forKey: .historyLimit)
         try c.encode(keepAudioRecordings, forKey: .keepAudioRecordings)

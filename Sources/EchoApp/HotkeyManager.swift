@@ -49,134 +49,101 @@ private extension NormalizedHotkey {
     }
 }
 
+enum HotkeyEventKind {
+    case pressed, released
+}
+
 /// Carbon delivers application-target events on the main thread.
 final class HotkeyManager {
     private static let signature = OSType(0x4543484F) // 'ECHO'
 
-    // Each physical Carbon slot owns its ID pair for its lifetime. A role swap moves
-    // the entire slot, so a later replacement never borrows the other live slot's ID.
-    private final class Slot {
-        var id: UInt32
-        var ref: EventHotKeyRef?
-        var hotkey: NormalizedHotkey?
-        var generation: UInt64 = 0
-
-        init(lastID: UInt32) { id = lastID }
-
-        func matches(id: UInt32, generation: UInt64) -> Bool {
-            ref != nil && self.id == id && self.generation == generation
-        }
-
-        func register(_ key: NormalizedHotkey) -> Bool {
-            if hotkey == key { return true }
-            let nextID = id <= 2 ? id + 2 : id - 2
-            let eventID = EventHotKeyID(signature: HotkeyManager.signature, id: nextID)
-            var candidate: EventHotKeyRef?
-            let status = RegisterEventHotKey(
-                key.carbonKeyCode, key.carbonModifiers, eventID, GetApplicationEventTarget(), 0, &candidate
-            )
-            guard status == noErr, let candidate else { return false }
-            if let ref, UnregisterEventHotKey(ref) != noErr {
-                UnregisterEventHotKey(candidate)
-                return false
-            }
-            ref = candidate
-            id = nextID
-            hotkey = key
-            generation += 1
-            return true
-        }
-
-        @discardableResult
-        func unregister() -> Bool {
-            guard let old = ref else { return true }
-            guard UnregisterEventHotKey(old) == noErr else { return false }
-            ref = nil
-            hotkey = nil
-            generation += 1
-            return true
-        }
+    private struct Slot {
+        let id: UInt32
+        let ref: EventHotKeyRef
+        var generation: UInt64 = 1
     }
 
-    private var primary = Slot(lastID: 3)
-    private var translate = Slot(lastID: 4)
-    private var escapeID: UInt32 = 4
-    private var cancelHotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private let onTrigger: (NormalizedHotkey) -> Void
+    // Odd recording IDs and even session IDs never alias, even for queued events.
+    // Allocate in UInt64 and fail closed rather than wrapping a Carbon ID.
+    private var nextRecordingID: UInt64 = 1
+    private var nextEscapeID: UInt64 = 2
+    private var slots: [NormalizedHotkey: Slot] = [:]
+    private var escapeSlot: Slot?
     private var onCancelEscape: (() -> Void)?
+    private var eventHandlerRef: EventHandlerRef?
+    private let onTrigger: (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void
 
-    var active: HotkeyPair { (primary.hotkey, translate.hotkey) }
+    private(set) var active: HotkeyGroups = ([], [])
 
-    init(onTrigger: @escaping (NormalizedHotkey) -> Void) {
+    init(onTrigger: @escaping (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void) {
         self.onTrigger = onTrigger
     }
 
-    func apply(primary: NormalizedHotkey?, translate: NormalizedHotkey?) -> (primary: String?, translate: String?) {
-        let previous = active
-        let target: HotkeyPair = (primary, translate)
-        var released: (slot: Slot, key: NormalizedHotkey)?
-        changes: for change in HotkeyChange.plan(from: previous, to: target) {
-            switch change {
-            case .swapRoles:
-                self.primary.generation += 1
-                self.translate.generation += 1
-                swap(&self.primary, &self.translate)
-            case .unregister(let role):
-                let slot = role == .polish ? self.primary : self.translate
-                let destination = role == .polish ? translate : primary
-                if let key = slot.hotkey, key == destination {
-                    // A failed transfer must not leave the source vacant or give
-                    // its old shortcut to the other role after replacement failed.
-                    guard slot.unregister() else { break changes }
-                    released = (slot, key)
-                } else {
-                    slot.unregister()
-                }
-            case .register(let role, let key):
-                let slot = role == .polish ? self.primary : self.translate
-                let peer = role == .polish ? self.translate : self.primary
-                let registered = peer.hotkey != key && ensureEventHandler() && slot.register(key)
-                if !registered, let released, released.slot.hotkey == nil,
-                   self.primary.hotkey != released.key, self.translate.hotkey != released.key {
-                    _ = released.slot.register(released.key)
-                    break changes
-                }
-            }
+    @discardableResult
+    func apply(target: HotkeyGroups) -> HotkeyGroups {
+        let plan = HotkeyChange.plan(from: active, to: target)
+        var registered = Set<NormalizedHotkey>()
+        for key in plan.register {
+            guard let id = UInt32(exactly: nextRecordingID) else { break }
+            nextRecordingID += 2
+            guard let slot = register(key.carbonKeyCode, modifiers: key.carbonModifiers, id: id) else { continue }
+            slots[key] = slot
+            registered.insert(key)
         }
 
-        func failure(_ name: String, _ requested: NormalizedHotkey?, _ actual: NormalizedHotkey?) -> String? {
-            guard requested != actual else { return nil }
-            guard let requested else { return "\(name)未能注销，仍使用 \(actual?.displayName ?? "")" }
-            return "\(name) \(requested.displayName) 注册失败，可能被其他软件占用"
+        let commit = plan.commit(registered: registered)
+        for key in commit.toPrimary + commit.toTranslate {
+            // Invalidate events queued for the old role without releasing the physical key.
+            slots[key]?.generation += 1
         }
-        return (failure("主热键", primary, self.primary.hotkey), failure("翻译热键", translate, self.translate.hotkey))
+        var live = commit.active
+        for key in commit.unregister {
+            guard let slot = slots[key] else { continue }
+            if UnregisterEventHotKey(slot.ref) == noErr {
+                slots[key] = nil
+            } else if active.primary.contains(key) {
+                live.primary.append(key)
+            } else {
+                live.translate.append(key)
+            }
+        }
+        active = live
+        return live
+    }
+
+    private func register(_ code: UInt32, modifiers: UInt32, id: UInt32) -> Slot? {
+        guard ensureEventHandler() else { return nil }
+        var ref: EventHotKeyRef?
+        let eventID = EventHotKeyID(signature: Self.signature, id: id)
+        // A shared registration can succeed without receiving events. Require
+        // exclusivity for temporary Esc too, so an occupied key is never advertised.
+        let status = RegisterEventHotKey(
+            code, modifiers, eventID, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &ref
+        )
+        guard status == noErr, let ref else { return nil }
+        return Slot(id: id, ref: ref)
     }
 
     @discardableResult
     func registerCancelEscape(onCancel: @escaping () -> Void) -> Bool {
         unregisterCancelEscape()
-        guard cancelHotKeyRef == nil, ensureEventHandler() else { return false }
-        escapeID = max(5, escapeID &+ 1)
-        let id = EventHotKeyID(signature: Self.signature, id: escapeID)
-        let status = RegisterEventHotKey(
-            UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &cancelHotKeyRef
-        )
-        guard status == noErr, cancelHotKeyRef != nil else { return false }
+        guard escapeSlot == nil, let id = UInt32(exactly: nextEscapeID) else { return false }
+        nextEscapeID += 2
+        guard let slot = register(UInt32(kVK_Escape), modifiers: 0, id: id) else { return false }
+        escapeSlot = slot
         onCancelEscape = onCancel
         return true
     }
 
     func unregisterCancelEscape() {
         onCancelEscape = nil
-        if let ref = cancelHotKeyRef, UnregisterEventHotKey(ref) == noErr {
-            cancelHotKeyRef = nil
+        if let slot = escapeSlot, UnregisterEventHotKey(slot.ref) == noErr {
+            escapeSlot = nil
         }
     }
 
     func unregister() {
-        primary.unregister()
-        translate.unregister()
+        apply(target: ([], []))
         unregisterCancelEscape()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
@@ -184,30 +151,45 @@ final class HotkeyManager {
         }
     }
 
-    private func dispatch(_ id: UInt32) {
-        if id == escapeID, let cancel = onCancelEscape {
-            // Capture this session's closure, not whichever one is registered at delivery time.
-            DispatchQueue.main.async { cancel() }
+    private func dispatch(_ id: UInt32, kind: HotkeyEventKind, at time: UInt64) {
+        guard eventHandlerRef != nil else { return }
+        if id == escapeSlot?.id {
+            guard kind == .pressed, let cancel = onCancelEscape else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.eventHandlerRef != nil, self.escapeSlot?.id == id,
+                      self.onCancelEscape != nil else { return }
+                cancel()
+            }
             return
         }
-        let slot = id == primary.id ? primary : translate
+        guard let (key, slot) = slots.first(where: { $0.value.id == id }) else { return }
         let generation = slot.generation
-        guard slot.matches(id: id, generation: generation), let key = slot.hotkey else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.eventHandlerRef != nil, slot.matches(id: id, generation: generation) else { return }
-            self.onTrigger(key)
+            guard let self, self.eventHandlerRef != nil, let current = self.slots[key],
+                  current.id == id, current.generation == generation else { return }
+            self.onTrigger(key, kind, time)
         }
     }
 
     private func ensureEventHandler() -> Bool {
         if eventHandlerRef != nil { return true }
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)
-        )
+        let events = [
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+        ]
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, eventRef, userData in
                 guard let userData, let eventRef else { return OSStatus(eventNotHandledErr) }
+                // Starting capture can block the main thread past the user's release.
+                let time = HotkeyGestureMachine.nanoseconds(fromEventSeconds: GetEventTime(eventRef))
+                    ?? DispatchTime.now().uptimeNanoseconds
+                let kind: HotkeyEventKind
+                switch GetEventKind(eventRef) {
+                case UInt32(kEventHotKeyPressed): kind = .pressed
+                case UInt32(kEventHotKeyReleased): kind = .released
+                default: return OSStatus(eventNotHandledErr)
+                }
                 var hotKeyID = EventHotKeyID()
                 let err = GetEventParameter(
                     eventRef, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
@@ -217,12 +199,12 @@ final class HotkeyManager {
                     return OSStatus(eventNotHandledErr)
                 }
                 let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                manager.dispatch(hotKeyID.id)
+                manager.dispatch(hotKeyID.id, kind: kind, at: time)
                 return noErr
             },
-            1, &eventType, Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef
+            numericCast(events.count), events, Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef
         )
-        return status == noErr
+        return status == noErr && eventHandlerRef != nil
     }
 
     deinit { unregister() }
