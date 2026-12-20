@@ -16,22 +16,42 @@ final class OverlayModel: ObservableObject {
     @Published var outputMode: OutputMode = .polish
     @Published var escapeRegistered = true
     @Published var elapsedText: String = "00:00"
-    @Published private(set) var noAudioWarning = false
-    @Published var audioWarning: String?
+    @Published private(set) var recordingReminder: RecordingReminder = .normal
+    @Published var audioWarning: String? {
+        didSet {
+            if mode == .recording { refreshReminder() }
+        }
+    }
+    private var noAudioWarning = false
+    private var countdownSeconds: Int?
     @Published var livePreview: String = ""
     @Published var polishingStage: PipelineStage? = nil
 
     var onCancel: (() -> Void)?
 
     func resetForRecording() {
-        setNoAudioWarning(false)
         livePreview = ""
         elapsedText = "00:00"
         polishingStage = nil
     }
 
-    func setNoAudioWarning(_ warning: Bool) {
-        if noAudioWarning != warning { noAudioWarning = warning }
+    func updateReminder(noAudioWarning: Bool, countdownSeconds: Int?) {
+        guard mode == .recording else { return }
+        self.noAudioWarning = noAudioWarning
+        self.countdownSeconds = countdownSeconds
+        refreshReminder()
+    }
+
+    private func refreshReminder() {
+        let next = RecordingReminder(audioWarning: audioWarning, countdownSeconds: countdownSeconds,
+                                     noAudioWarning: noAudioWarning)
+        if recordingReminder != next { recordingReminder = next }
+    }
+
+    func clearReminder() {
+        noAudioWarning = false
+        countdownSeconds = nil
+        if recordingReminder != .normal { recordingReminder = .normal }
     }
 }
 
@@ -97,13 +117,15 @@ struct WaveformPillView: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
 
-            if let warning = model.audioWarning {
-                Text(warning).font(.system(size: 11)).foregroundColor(.yellow)
-                    .lineLimit(2).minimumScaleFactor(0.85)
-            } else if model.noAudioWarning {
-                Label("未检测到声音", systemImage: "mic.slash.fill")
-                    .font(.system(size: 11)).foregroundColor(.yellow).fixedSize()
-                    .help("请检查麦克风")
+            if let message = model.recordingReminder.message {
+                if model.recordingReminder == .noAudio {
+                    Label(message, systemImage: "mic.slash.fill")
+                        .font(.system(size: 11)).foregroundColor(.yellow).fixedSize()
+                        .help("请检查麦克风")
+                } else {
+                    Text(message).font(.system(size: 11)).monospacedDigit().foregroundColor(.yellow)
+                        .lineLimit(2).minimumScaleFactor(0.85)
+                }
             }
 
             cancelButton("取消本次录音")
@@ -222,6 +244,7 @@ final class WaveformOverlayController {
         activeBridge = bridge
         self.startedAtUptimeNs = startedAtUptimeNs
         model.mode = .recording
+        model.updateReminder(noAudioWarning: false, countdownSeconds: nil)
         presentPanel()
         startFrameDriver()
     }
@@ -262,12 +285,6 @@ final class WaveformOverlayController {
         panel?.orderOut(nil)
     }
 
-    func checkNoAudioTimeout(nowUptimeNs: UInt64 = AudioLevelBridge.nowUptimeNs()) {
-        guard model.mode == .recording, let startedAtUptimeNs else { return }
-        let elapsed = seconds(from: startedAtUptimeNs, to: nowUptimeNs)
-        model.setNoAudioWarning(meter.checkNoAudioTimeout(elapsedSeconds: elapsed))
-    }
-
     private func startFrameDriver() {
         let proxy = DisplayLinkProxy()
         proxy.owner = self
@@ -283,6 +300,7 @@ final class WaveformOverlayController {
     }
 
     private func stopFrameDriver() {
+        model.clearReminder()
         displayLink?.invalidate()
         displayLink = nil
         frameTimer?.invalidate()
@@ -310,7 +328,6 @@ final class WaveformOverlayController {
         let snapshot = meter.advance(displayLevel: levels.displayLevel, pcmVoiceLevel: levels.pcmVoiceLevel,
                                      dt: dt, elapsedSeconds: elapsed)
         if snapshot != renderState.snapshot { renderState.snapshot = snapshot }
-        model.setNoAudioWarning(snapshot.noAudioWarning)
     }
 
     private func presentPanel() {

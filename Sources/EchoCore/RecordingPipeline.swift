@@ -290,6 +290,7 @@ public actor RecordingPipeline {
         captureInterrupted: Bool,
         startWindow: WindowSnapshot? = nil,
         stopWindow: WindowSnapshot? = nil,
+        omitContextAndRecentHistory: Bool = false,
         latency: RecordingLatency = RecordingLatency(),
         onStage: (@Sendable (PipelineStage) -> Void)? = nil
     ) async throws -> PipelineCompletion? {
@@ -307,8 +308,8 @@ public actor RecordingPipeline {
         do { try activeWAV.close(writer) } catch { closeFailure = error }
         let pendingSender = sender
         let cleanup = ASRCleanup()
-        let session = stopWindow?.matchingSession(start: startWindow)
-        let appName = stopWindow == nil ? currentActiveApp : stopWindow?.appName
+        let session = omitContextAndRecentHistory ? nil : stopWindow?.matchingSession(start: startWindow)
+        let appName = omitContextAndRecentHistory ? nil : (stopWindow == nil ? currentActiveApp : stopWindow?.appName)
         var entry = HistoryEntry(
             id: currentEntryID, createdAt: startedAt ?? Date(), durationSeconds: writer.durationSeconds,
             activeApp: appName, rawText: "", audioPath: audioPath, outputMode: outputMode
@@ -352,7 +353,7 @@ public actor RecordingPipeline {
         entry.asrLatencyMs = result.finishLatencyMs
         guard !raw.isEmpty else {
             if !incomplete && closeFailure == nil {
-                try FileManager.default.removeItem(at: writer.url)
+                try Self.discardSilentRecording(writer)
                 return nil
             }
             let reason: String
@@ -395,7 +396,7 @@ public actor RecordingPipeline {
                 guard !skipPolish else { throw PipelineFailure.translationSkipped }
                 polished = try await Self.process(
                     entry, mode: outputMode, llm: config.llm, vocab: currentVocab,
-                    recentHistory: historyStore.recentContext(for: rawSavedEntry, session: session),
+                    recentHistory: session.flatMap { historyStore.recentContext(for: rawSavedEntry, session: $0) },
                     polisherFactory: polisherFactory
                 ) { progress in
                     latency.startLLM(chunks: progress.chunkCount)
@@ -422,9 +423,15 @@ public actor RecordingPipeline {
         entry = try persist(entry, replacing: rawSavedEntry, recordingSession: session)
         try Self.checkWinner(entry, mode: outputMode)
         return PipelineCompletion(
-            entry: entry, textToOutput: entry.preferredText, usedRawFallback: false,
+            entry: entry, textToOutput: captureInterrupted ? "" : entry.preferredText, usedRawFallback: false,
             chunkCount: polished.skipped ? 0 : polished.chunkCount
         )
+    }
+
+    // Recheck after ASR result processing, immediately before the irreversible operation.
+    package static func discardSilentRecording(_ writer: WAVWriter) throws {
+        try Task.checkCancellation()
+        try FileManager.default.removeItem(at: writer.url)
     }
 
     // commit can return a different writer's winning snapshot, including on the fallback path.

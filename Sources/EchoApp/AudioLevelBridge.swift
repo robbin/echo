@@ -51,17 +51,18 @@ final class AudioLevelBridge: @unchecked Sendable {
     }
 
     func writeTap(metrics: PCMShortWindowMetrics, uptimeNs: UInt64) {
-        tapLock.withLock {
-            let pending = pendingTap?.metrics
-            let merged = PCMShortWindowMetrics(
-                peakMeterLevel: max(pending?.peakMeterLevel ?? 0, metrics.peakMeterLevel),
-                tailMeterLevel: metrics.tailMeterLevel,
-                maxWindowRMSLevel: max(pending?.maxWindowRMSLevel ?? 0, metrics.maxWindowRMSLevel),
-                activeWindowCount: max(pending?.activeWindowCount ?? 0, metrics.activeWindowCount)
-            )
-            tapSequence &+= 1
-            pendingTap = TapReading(metrics: merged, uptimeNs: uptimeNs, sequence: tapSequence)
-        }
+        // PCM has already reached the detector and recording buffer. Only a visual sample can be lost.
+        guard tapLock.try() else { return }
+        defer { tapLock.unlock() }
+        let pending = pendingTap?.metrics
+        let merged = PCMShortWindowMetrics(
+            peakMeterLevel: max(pending?.peakMeterLevel ?? 0, metrics.peakMeterLevel),
+            tailMeterLevel: metrics.tailMeterLevel,
+            maxWindowRMSLevel: max(pending?.maxWindowRMSLevel ?? 0, metrics.maxWindowRMSLevel),
+            activeWindowCount: max(pending?.activeWindowCount ?? 0, metrics.activeWindowCount)
+        )
+        tapSequence &+= 1
+        pendingTap = TapReading(metrics: merged, uptimeNs: uptimeNs, sequence: tapSequence)
     }
 
     @MainActor

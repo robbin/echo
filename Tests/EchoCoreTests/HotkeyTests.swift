@@ -299,6 +299,31 @@ extension TestRunner {
             }
         }
 
+        await runTest("holdStateAndSessionEndRejectDelayedPresses") {
+            let a = try shortcut("a"), b = try shortcut("b")
+            var machine = HotkeyGestureMachine()
+            try expect(!machine.isHoldingInitiatingKey && machine.press(a, at: 0, state: .idle) == .start(a),
+                       "initial press at uptime zero")
+            try expect(machine.isHoldingInitiatingKey, "hybrid press not tracked")
+            try expect(machine.release(b, at: 1, state: .recording) == .none && machine.isHoldingInitiatingKey,
+                       "peer released initiator")
+            try expect(machine.release(a, at: 2, state: .recording) == .none && !machine.isHoldingInitiatingKey,
+                       "short tap retained hold")
+            try expect(machine.press(b, at: 3, state: .recording) == .stop && !machine.isHoldingInitiatingKey,
+                       "stop press mistaken for hold")
+            machine.reset(at: 100)
+            machine.reset(at: 90)
+            try expect(machine.press(b, at: 99, state: .idle) == .none &&
+                       machine.press(a, at: 100, state: .idle) == .none, "queued press restarted closed session")
+            try expect(machine.press(a, at: 101, state: .idle) == .start(a), "fresh press blocked")
+            machine.reset()
+            try expect(!machine.isHoldingInitiatingKey && machine.press(b, at: 101, state: .idle) == .none,
+                       "default reset lost boundary")
+            machine.mode = .toggle
+            try expect(machine.press(a, at: 102, state: .idle) == .start(a) && !machine.isHoldingInitiatingKey,
+                       "toggle granted hold exemption")
+        }
+
         await runTest("hybridResetAndClockRegressionDoNotLeakGestures") {
             let a = try shortcut("a")
             var machine = HotkeyGestureMachine(thresholdNanoseconds: 10)

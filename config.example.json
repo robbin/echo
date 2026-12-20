@@ -24,6 +24,7 @@
     "chunkTargetChars": 850,
     "maxConcurrentChunks": 3
   },
+  "silenceAutoStopSeconds": 60,
   "hotkeyMode": "hybrid",
   "hotkey": [
     {"key": "space", "modifiers": ["option"]},

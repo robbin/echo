@@ -9,7 +9,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum AppState {
         case idle
         case starting
-        case recording(startedAt: Date)
+        case recording
         case polishing
 
         var gestureState: HotkeyGestureMachine.State {
@@ -22,6 +22,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private enum StopReason {
+        case manual, silenceAutoStop, captureInterrupted, systemSleep
+
+        var protectsAudio: Bool { self == .captureInterrupted || self == .systemSleep }
+    }
+
     @MainActor
     private final class ActiveSession {
         let id: UUID
@@ -29,7 +35,12 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         private static let logQueue = DispatchQueue(label: "echo.latency", qos: .utility)
         var latency: RecordingLatency? // History actions have no recording.
         let levelBridge = AudioLevelBridge()
-        var startedAtUptimeNs: UInt64 = 0
+        var silenceMonitor: SilenceMonitor?
+        var initialClipboardChangeCount: Int?
+        var elapsed: TimeInterval? {
+            guard let start = silenceMonitor?.startedAtUptimeNs else { return nil }
+            return Double(AudioLevelBridge.nowUptimeNs() - start) / 1e9
+        }
         let outputMode: OutputMode
         let isTemporaryTranslation: Bool
         var escapeRegistered = false
@@ -43,11 +54,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let savedFlag = OSAllocatedUnfairLock(initialState: false)
         var rawSaved: Bool { savedFlag.withLock { $0 } }
         var restoreFailed = false
+        var sleptDuringPolishing = false
         var targetPID: pid_t?
 
         func markStop() {
-            let duration = startedAtUptimeNs == 0 ? nil : Double(AudioLevelBridge.nowUptimeNs() - startedAtUptimeNs) / 1e9
-            latency?.stop(duration: duration)
+            latency?.stop(duration: elapsed)
         }
 
         func log(_ status: LatencyLog.Status) {
@@ -82,6 +93,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var activeSession: ActiveSession?
     private var state: AppState = .idle
     private var elapsedTimer: Timer?
+    private var sleepObserver: NSObjectProtocol?
     private var lastErrorText: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -89,13 +101,30 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         reloadConfig()
         setupStatusItem()
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.willSleep() }
+        }
 
         if !ClipboardPaster.isAccessibilityTrusted(prompt: false) {
             overlay.showToast("Echo 已启动（请在系统设置授予辅助功能以自动粘贴）", isError: false, duration: 3.5)
         }
     }
 
+    private func willSleep() {
+        guard let session = activeSession else { return }
+        switch state {
+        case .starting: cancelActiveSession()
+        case .recording: stopAndPolish(sessionID: session.id, reason: .systemSleep)
+        case .polishing: session.sleptDuringPolishing = true
+        case .idle: break
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
+        sleepObserver = nil
         stopElapsedTimer()
         overlay.hide()
         let session = activeSession
@@ -188,9 +217,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .starting:
             button.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "正在启动录音")
             button.title = modeLabel
-        case .recording(let startedAt):
+        case .recording:
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录音")
-            button.title = modeLabel + " " + formatElapsed(Date().timeIntervalSince(startedAt))
+            button.title = modeLabel + " " + formatElapsed(activeSession?.elapsed ?? 0)
         case .polishing:
             button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: english ? "正在翻译" : "正在整理")
             button.title = modeLabel
@@ -221,7 +250,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func endSession(_ session: ActiveSession) {
         guard activeSession?.id == session.id else { return }
-        gestureMachine.reset()
+        // Carbon event times use the Dispatch uptime domain, not CLOCK_UPTIME_RAW.
+        gestureMachine.reset(at: DispatchTime.now().uptimeNanoseconds)
         session.contextTask?.cancel()
         activeSession = nil
         state = .idle
@@ -283,7 +313,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startRecording(outputMode: mode)
             if case .idle = state { gestureMachine.reset() }
         case .stop:
-            stopAndPolish()
+            if let id = activeSession?.id { stopAndPolish(sessionID: id, reason: .manual) }
         case .cancelStart:
             cancelActiveSession()
         case .none:
@@ -345,6 +375,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         })
         let session = ActiveSession(id: id, pipeline: pipe, outputMode: outputMode)
+        let silenceSeconds = config.silenceAutoStopSeconds
+        session.initialClipboardChangeCount = ClipboardPaster.changeCount()
         session.latency = RecordingLatency()
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
@@ -370,8 +402,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let capture = try AudioCapture.start(
                     levelBridge: session.levelBridge,
                     onInterruption: { [weak self] in
-                        guard let self, self.activeSession?.id == id, case .recording = self.state else { return }
-                        self.stopAndPolish(interrupted: true)
+                        self?.stopAndPolish(sessionID: id, reason: .captureInterrupted)
                     }
                 )
                 guard self.activeSession?.id == id, !Task.isCancelled else {
@@ -379,7 +410,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     await pipe.cancel()
                     return
                 }
-                session.startedAtUptimeNs = AudioLevelBridge.nowUptimeNs()
+                let monitor = capture.beginSilenceMonitoring(seconds: silenceSeconds)
+                session.silenceMonitor = monitor
                 session.captureSession = capture
                 let drained = session.drained
                 drained.enter()
@@ -392,11 +424,10 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
 
-                let now = Date()
-                self.state = .recording(startedAt: now)
+                self.state = .recording
                 self.overlay.showRecording(
                     bridge: session.levelBridge,
-                    startedAtUptimeNs: session.startedAtUptimeNs,
+                    startedAtUptimeNs: monitor.startedAtUptimeNs,
                     outputMode: session.outputMode,
                     escapeRegistered: session.escapeRegistered
                 )
@@ -405,7 +436,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.audioMuteController.muteForRecording(delayMs: self.config.interactionSounds ? 140 : 0)
                 }
                 self.updateStatusBarAppearance()
-                self.startElapsedTimer(since: now, sessionID: id)
+                self.startElapsedTimer(sessionID: id)
             } catch {
                 await pipe.cancel()
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
@@ -417,36 +448,49 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func stopAndPolish(interrupted: Bool = false) {
-        guard case .recording = state, let session = activeSession,
+    private func stopAndPolish(sessionID id: UUID, reason requested: StopReason) {
+        guard case .recording = state, let session = activeSession, session.id == id,
               let capture = session.captureSession, let latency = session.latency else { return }
+        // Claim the stop before any engine teardown, AX lookup or asynchronous work.
+        state = .polishing
+        // Sample before AX and engine teardown: neither can extend the measured PCM gap.
+        let stopTime = AudioLevelBridge.nowUptimeNs()
+        let captureLost = session.silenceMonitor?.hasCaptureLoss(at: stopTime) ?? true
         session.markStop()
-        let pipe = session.pipeline
         stopElapsedTimer()
-        let target = ActiveWindowContext.currentFrontApp()
-        session.targetPID = target.pid
+        let pipe = session.pipeline
         let startContext = session.contextTask
         startContext?.cancel() // A lookup still pending at stop cannot establish the start window.
-        let stopContext = ActiveWindowContext.capture(target, readTitle: session.outputMode == .polish && config.llm.enabled)
-        session.contextTask = stopContext
+        session.contextTask = nil
+        if !captureLost && requested == .manual {
+            let target = ActiveWindowContext.currentFrontApp()
+            session.targetPID = target.pid
+            session.contextTask = ActiveWindowContext.capture(
+                target, readTitle: session.outputMode == .polish && config.llm.enabled
+            )
+        } else if !captureLost && requested == .silenceAutoStop {
+            session.targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
+        // Never short-circuit draining, even when capture loss was already latched.
         let drained = capture.stop(drainTail: true)
-        let captureInterrupted = interrupted || !drained
+        let reason: StopReason = captureLost || !drained ? .captureInterrupted : requested
         session.captureSession = nil
         restoreAudio(for: session)
-        state = .polishing
-        if captureInterrupted {
-            overlay.model.audioWarning = "麦克风采集中断，正在保留录音"
+        if reason.protectsAudio {
+            session.contextTask?.cancel()
+            session.contextTask = nil
+            overlay.model.audioWarning = reason == .systemSleep
+                ? "系统即将休眠，正在保留录音" : "麦克风采集中断，正在保留录音"
         }
-        SoundFeedback.play(.stop, enabled: config.interactionSounds)
+        if requested != .systemSleep { SoundFeedback.play(.stop, enabled: config.interactionSounds) }
         overlay.showPolishing(initialStage: .finalizingASR(liveChars: overlay.model.livePreview.count),
                               outputMode: session.outputMode, escapeRegistered: session.escapeRegistered)
         updateStatusBarAppearance()
 
-        let id = session.id
         session.polishingTask = Task { @MainActor [weak self] in
             await session.drainTask?.value
-            let stop = await stopContext.value
-            let start = await startContext?.value
+            let stop = await session.contextTask?.value
+            let start = reason == .manual ? await startContext?.value : nil
             guard let self, self.activeSession?.id == id, !Task.isCancelled else {
                 await pipe.cancel(keepingAudio: true)
                 return
@@ -454,10 +498,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { self.endSession(session) }
             do {
                 let saved = session.savedFlag
-                let windows = stop.snapshots(start: start)
+                let windows = stop?.snapshots(start: start)
                 let result = try await pipe.finishAndPolish(
-                    outputMode: session.outputMode, captureInterrupted: captureInterrupted,
-                    startWindow: windows.start, stopWindow: windows.stop, latency: latency
+                    outputMode: session.outputMode, captureInterrupted: reason.protectsAudio,
+                    startWindow: windows?.start, stopWindow: windows?.stop,
+                    omitContextAndRecentHistory: reason != .manual, latency: latency
                 ) { [weak self] stage in
                     if case .rawSaved = stage { saved.withLock { $0 = true } }
                     Task { @MainActor in
@@ -468,17 +513,19 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 guard let completion = result else {
                     session.log(.noSpeech)
-                    self.overlay.showToast("未检测到语音内容", duration: 1.5)
+                    let message = reason == .silenceAutoStop ? AutoStopOutcome.noSpeech.message() : "未检测到语音内容"
+                    self.overlay.showToast(message, duration: 1.5)
                     return
                 }
-                if captureInterrupted {
+                if reason.protectsAudio {
                     session.log(.failed)
-                    let warning = completion.entry.asrWarning ?? "麦克风采集中断，已保留录音"
+                    let warning = reason == .systemSleep ? "系统休眠，已保留录音和识别原文"
+                        : (completion.entry.asrWarning ?? "麦克风采集中断，已保留录音")
                     self.lastErrorText = warning
                     self.overlay.showToast(warning, isError: true, duration: 4)
                     return
                 }
-                self.output(completion, session: session)
+                self.output(completion, session: session, reason: reason)
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 session.log(.failed)
@@ -496,11 +543,40 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func output(_ completion: PipelineCompletion, session: ActiveSession) {
+    private func output(_ completion: PipelineCompletion, session: ActiveSession, reason: StopReason) {
         let fallback = completion.usedRawFallback ? "润色失败，已回退 ASR 原文" : nil
         let warnings = [fallback, completion.entry.asrWarning].compactMap { $0 }
         let warning = warnings.isEmpty ? nil : warnings.joined(separator: "。")
         if let warning { lastErrorText = warning }
+
+        if session.sleptDuringPolishing {
+            session.log(completion.usedRawFallback ? .fallback : .ok)
+            let message = "处理期间系统休眠，结果已保存至最近记录，未覆盖剪贴板"
+            overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 4)
+            return
+        }
+
+        if reason == .silenceAutoStop {
+            let outcome: AutoStopOutcome
+            if let pid = session.targetPID, pid > 0,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+               let initial = session.initialClipboardChangeCount, ClipboardPaster.changeCount() == initial {
+                guard ClipboardPaster.copyToClipboard(completion.textToOutput) else {
+                    session.log(.failed)
+                    let message = (warning.map { "\($0)。" } ?? "") + "静默自动结束，写入剪贴板失败，请从最近记录复制"
+                    lastErrorText = message
+                    overlay.showToast(message, isError: true, duration: 4)
+                    return
+                }
+                outcome = .copied
+            } else {
+                outcome = .savedOnly
+            }
+            session.log(completion.usedRawFallback ? .fallback : .ok)
+            let message = outcome.message(usedRawFallback: completion.usedRawFallback, asrWarning: completion.entry.asrWarning)
+            overlay.showToast(message, isError: warning != nil, duration: 3.5)
+            return
+        }
 
         let targetPID = session.targetPID
         let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -554,8 +630,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func stopFromMenu(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? UUID, activeSession?.id == id else { return }
-        stopAndPolish()
+        guard let id = sender.representedObject as? UUID else { return }
+        stopAndPolish(sessionID: id, reason: .manual)
     }
 
     @objc private func cancelFromMenu(_ sender: NSMenuItem) {
@@ -591,14 +667,27 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         endSession(session)
     }
 
-    private func startElapsedTimer(since start: Date, sessionID: UUID) {
+    private func startElapsedTimer(sessionID: UUID) {
         stopElapsedTimer()
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.activeSession?.id == sessionID, case .recording = self.state else { return }
-                self.overlay.checkNoAudioTimeout()
-                self.overlay.model.elapsedText = self.formatElapsed(Date().timeIntervalSince(start))
-                self.updateStatusBarAppearance()
+            MainActor.assumeIsolated {
+                guard let self, case .recording = self.state, let session = self.activeSession,
+                      session.id == sessionID, let monitor = session.silenceMonitor else { return }
+                let decision = monitor.check(at: AudioLevelBridge.nowUptimeNs(),
+                                             isHoldingInitiatingKey: self.gestureMachine.isHoldingInitiatingKey)
+                switch decision {
+                case .recording(let noAudioWarning, let countdownSeconds):
+                    self.overlay.model.updateReminder(noAudioWarning: noAudioWarning, countdownSeconds: countdownSeconds)
+                    let elapsed = self.formatElapsed(session.elapsed ?? 0)
+                    if self.overlay.model.elapsedText != elapsed { self.overlay.model.elapsedText = elapsed }
+                    self.updateStatusBarAppearance()
+                case .stop:
+                    self.stopAndPolish(sessionID: sessionID, reason: .silenceAutoStop)
+                case .captureLost:
+                    self.stopAndPolish(sessionID: sessionID, reason: .captureInterrupted)
+                case .finished:
+                    break
+                }
             }
         }
         elapsedTimer = timer
@@ -623,7 +712,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch state {
         case .idle: statusTitle = "空闲"
         case .starting: statusTitle = "正在启动录音…"
-        case .recording(let startedAt): statusTitle = "录音中 \(formatElapsed(Date().timeIntervalSince(startedAt)))"
+        case .recording: statusTitle = "录音中 \(formatElapsed(activeSession?.elapsed ?? 0))"
         case .polishing: statusTitle = currentMode == .translateToEnglish ? "正在翻译…" : "正在整理…"
         }
         func note(_ title: String) {
@@ -887,7 +976,11 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     text = try await pipe.retryPolish(entry: entry, onProgress: progress).preferredText
                 }
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
-                if ClipboardPaster.copyToClipboard(text) {
+                if session.sleptDuringPolishing {
+                    let message = temporary ? "处理期间系统休眠，临时译文未复制，请重新翻译"
+                        : "处理期间系统休眠，结果已保存至最近记录，未覆盖剪贴板"
+                    self.overlay.showToast(message, duration: 4)
+                } else if ClipboardPaster.copyToClipboard(text) {
                     self.overlay.showToast("\(action)完成并已复制")
                 } else if temporary {
                     let message = "无法写入剪贴板，请重试翻译"

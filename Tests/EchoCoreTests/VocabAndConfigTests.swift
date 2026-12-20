@@ -396,6 +396,39 @@ extension TestRunner {
             try expect(llmEnv.resolvedAPIKey(environment: ["TEST_LLM_KEY": "llm-secret"]) == "llm-secret", "llm env fallback failed")
         }
 
+        await runTest("silenceTimeoutDefaultsBoundariesAndResave") {
+            try expect(EchoConfig().silenceAutoStopSeconds == 60, "new install timeout")
+            let file = root.appendingPathComponent("silence-config.json")
+            for (value, expected) in [(nil, 60), ("null", 60), ("0", 0), ("20", 20), ("123", 123), ("600", 600)] {
+                let json = value.map { #"{"silenceAutoStopSeconds":\#($0)}"# } ?? "{}"
+                try Data(json.utf8).write(to: file)
+                var config = try ConfigLoader.load(from: file)
+                try expect(config.silenceAutoStopSeconds == expected, "wrong decoded seconds for \(json)")
+                config.muteBackgroundAudio.toggle()
+                config.hotkeyMode = .toggle
+                try ConfigLoader.save(config, to: file)
+                let fields = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
+                try expect(fields?["silenceAutoStopSeconds"] as? Int == expected, "re-save omitted seconds")
+                try expect(try ConfigLoader.load(from: file) == config, "toggle changed stored timeout")
+            }
+        }
+
+        await runTest("invalidSilenceTimeoutIsAnExplicitConfigurationError") {
+            let file = root.appendingPathComponent("invalid-silence-config.json")
+            for value in ["-1", "1", "19", "601", "20.5", "20.0", "6e1", #""60""#, "false", "{}", "[]"] {
+                let data = Data(#"{"silenceAutoStopSeconds":\#(value)}"#.utf8)
+                try data.write(to: file)
+                do {
+                    _ = try ConfigLoader.load(from: file)
+                    throw TestFailure(description: "accepted invalid seconds: \(value)")
+                } catch DecodingError.dataCorrupted(let context) {
+                    try expect(context.codingPath.last?.stringValue == "silenceAutoStopSeconds" &&
+                               context.debugDescription.contains("20...600"), "missing field or range")
+                }
+                try expect(try Data(contentsOf: file) == data, "loader replaced invalid input")
+            }
+        }
+
         await runTest("partialConfigPreservesDefaultsAndExplicitThinking") {
             let decoder = JSONDecoder()
             let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{}}"#.utf8))

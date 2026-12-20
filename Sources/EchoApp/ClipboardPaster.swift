@@ -26,6 +26,10 @@ enum ClipboardPaster {
         }
     }
 
+    static func changeCount() -> Int {
+        NSPasteboard.general.changeCount
+    }
+
     static func copyToClipboard(_ text: String) -> Bool {
         let pb = NSPasteboard.general
         restoreGeneration &+= 1
