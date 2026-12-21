@@ -124,6 +124,23 @@ extension TestRunner {
             }
         }
 
+        await runTest("leakDetectorUsesLiteralSupportForNumberRewritesAt24Characters") {
+            let spoken = "第一组有两人第二组有三人第三组有四人第四组有五人"
+            let digits = "第1组有2人第2组有3人第3组有4人第4组有5人"
+            try expect(digits.count == 24, "wrong number rewrite boundary")
+            // Dense rewrites share no six-character run with the source, even when the values agree.
+            try expect(leaks(digits, history: digits, source: spoken) && leaks(digits, source: spoken, preceding: digits),
+                       "semantic equivalence incorrectly counted as literal source support")
+            try expect(!leaks(String(digits.dropLast()), history: digits, source: spoken), "23-character match triggered")
+            try expect(!leaks(digits, history: spoken, source: spoken), "history matched across numeral systems")
+            try expect(!leaks(digits, history: digits, source: digits), "literal repetition rejected")
+            let local = digits.replacingOccurrences(of: "第1组", with: "第一组")
+            try expect(!leaks(digits, history: digits, source: local), "isolated number rewrite rejected")
+
+            let numbers = "零零一二三四五六七八九零001234567890"
+            try expect(numbers.count == 24 && !leaks(numbers, history: numbers), "pure digit string with 12 Han characters rejected")
+        }
+
         await runTest("leakDetectorAllowsRealRepetitionAndLocalCorrections") {
             let short = "本次共有14个小组参加了活动"
             try expect(short.count == 14 && !leaks(short, history: short, source: "本次共有十四个小组参加了活动"),

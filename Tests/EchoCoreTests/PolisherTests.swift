@@ -169,7 +169,7 @@ extension TestRunner {
             try expect(sys.hasSuffix("个人词表与术语参考：\n" + vocab.llmPromptSection()), "Chinese glossary missing")
             for rule in ["克制", "改口", "优先于残句清理", "150 字", "必须在自然语义边界", "2～4 句", "恰好空一行",
                          "段内不逐句换行", "不要机械硬拆", "逐条反馈", "正文与列表之间空一行", "小标题", "路径与文件名",
-                         "保留原文自然夹用的英文", "规范单位", "严禁扩写", "纯文本"] {
+                         "保留原文自然夹用的英文", "规范中英文术语大小写", "严禁扩写", "纯文本"] {
                 try expect(sys.contains(rule), "missing Chinese rule: \(rule)")
             }
 
@@ -214,6 +214,42 @@ extension TestRunner {
             let single = PromptBuilder.userPrompt(rawTranscript: "好", activeApp: nil, recentHistory: "不可注入",
                                                   mode: .translateToEnglish)
             try expect(!single.contains("recent_history") && !single.contains("不可注入"), "direct prompt leaked history")
+        }
+
+        await runTest("numberRulesDistinguishQuantitiesFromIdiomsAndPreserveValues") {
+            let chinese = PromptBuilder.systemPrompt(vocab: Vocab())
+            let english = PromptBuilder.systemPrompt(vocab: Vocab(), mode: .translateToEnglish)
+            guard let polish = chinese.split(separator: "\n").first(where: { $0.hasPrefix("4. ") }),
+                  let translation = english.split(separator: "\n").first(where: { $0.hasPrefix("6. Terminology.") }) else {
+                throw TestFailure(description: "missing number rules")
+            }
+            for rule in ["实际数值、数量、序号或连续数字串，默认优先使用阿拉伯数字与规范单位",
+                         "“一二三四”写作“1234”", "“三个”写作“3 个”", "“两次”写作“2 次”",
+                         "第 1 步", "3～5 天", "80%", "1500 字", "20MB",
+                         "逐位念出的数字保留顺序和前导零", "不改变数值、单位、精度或范围",
+                         "专名、成语、惯用表达、非计数的“一”、习惯性约数及明确讨论汉字本身时保留汉字",
+                         "看一下", "我有一个问题", "这一点", "一两个", "三五天", "星期一", "第一性原理"] {
+                try expect(polish.contains(rule), "missing Chinese number rule: \(rule)")
+            }
+            for rule in ["Prefer digits for actual quantities, counts, measurements, dates, times, ranges",
+                         "numbered steps and digit strings, including small numbers", "3 options, 2 retries, Step 1, 1234",
+                         "Use words where idiomatic", "a/an, one as a pronoun, one of, once, at first and the first time",
+                         "Preserve exact values, units, precision, leading zeros",
+                         "currencies, percentages, versions, paths and identifiers"] {
+                try expect(translation.contains(rule), "missing English number rule: \(rule)")
+            }
+        }
+
+        await runTest("numberFormattingRequiresAnLLMRequestAtTheDefaultPolishThreshold") {
+            let http = try ScriptedHTTP([.reply("0012")])
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(), transport: http)
+            let short = try await polisher.polish(rawTranscript: "一二三")
+            let full = try await polisher.polish(rawTranscript: "零零一二")
+            let requests = await http.messages
+            try expect(short.skipped && short.text == "一二三", "short digit string converted locally")
+            try expect(requests.count == 1 && requests[0][1]["content"]?.hasSuffix("<transcript>\n零零一二\n</transcript>") == true,
+                       "expected only the unchanged four-character transcript")
+            try expect(!full.skipped && full.text == "0012", "leading zeros lost from model reply")
         }
 
         await runTest("promptPrefixStableAndFormattingReminderCountsTrimmedCharacters") {
@@ -805,7 +841,8 @@ extension TestRunner {
         await runTest("polishSkipAndConfigurationErrors") {
             let http = ControlledHTTP()
             let missing = "ECHO_UNSET_\(UUID())"
-            for (text, enabled, expected) in [("  \n", true, ""), (" 测试 ", true, "测试"), ("不应调用网络", false, "不应调用网络")] {
+            for (text, enabled, expected) in [("  \n", true, ""), (" 测试 ", true, "测试"),
+                                               ("不应调用网络", false, "不应调用网络"), ("一二三四", false, "一二三四")] {
                 let config = LLMConfig(enabled: enabled, apiKeyEnv: missing)
                 let result = try await OpenAICompatiblePolisher(config: config, vocab: Vocab(), transport: http)
                     .polish(rawTranscript: text)
