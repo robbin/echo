@@ -26,11 +26,12 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 ### 代码分层与并发边界
 
-四个 SwiftPM target 均使用 Swift 6 语言模式。`EchoCore` 仅依赖 Foundation，同步共享状态由 `Locked<Value>` 封装，锁内不跨异步等待。生产代码只有该锁和继承 `NSObject` 的 `WebSocketTaskObserver` 使用 `@unchecked Sendable`。
+`Package.swift` 为 `EchoCore`、`EchoApp`、`EchoCLI` 和 `EchoTests` 四个 target 显式设置 `.swiftLanguageMode(.v6)`，均使用 Swift 6 语言模式。`EchoCore` 仅依赖 Foundation，同步共享状态由 `Locked<Value>` 封装，锁内不跨异步等待。生产代码只有该锁和继承 `NSObject` 的 `WebSocketTaskObserver` 使用 `@unchecked Sendable`。
 
-- App：`EchoAppDelegate` 管理生命周期、配置和状态栏，`+Session` 负责热键、采集、输出与取消，`+Menu` 负责菜单及动作。三者共用主执行器上的会话状态。后台 AX 采样后将窗口引用一次性移交主执行器，跨会话比较不离开主执行器。
-- ASR：`RealtimeASRProtocol` 解析事件并累积转写，`RealtimeASRDiagnostics` 定义传输接口、观测快照与结果，`DashScopeRealtimeASR` 持有 WebSocket 实现和连接状态机。
-- LLM：`TranscriptChunker` 切分原文并定义拼接规则，`PromptBuilder` 组装提示词，`LLMStreamParser` 定义流接口、解析 SSE/JSON 并适配推理参数。`Polisher` 负责 HTTP 传输、请求编排、结果校验与进度。
+- App：`EchoAppDelegate.swift` 管理生命周期、配置和状态栏，`EchoAppDelegate+Session.swift` 负责热键、采集、输出与取消，`EchoAppDelegate+Menu.swift` 负责菜单及动作。三者共用主执行器上的会话状态。后台 AX 采样后将窗口引用一次性移交主执行器，跨会话比较不离开主执行器。
+- ASR：`RealtimeASRProtocol.swift` 解析事件并累积转写，`RealtimeASRDiagnostics.swift` 定义传输接口、观测快照与结果，`DashScopeRealtimeASR.swift` 持有 WebSocket 实现和连接状态机。
+- LLM：`TranscriptChunker.swift` 切分原文并定义拼接规则，`PromptBuilder.swift` 组装提示词，`LLMStreamParser.swift` 定义流接口、解析 SSE/JSON 并适配推理参数。`Polisher.swift` 负责 HTTP 传输、请求编排、结果校验与进度。
+- 会话与存储：`RecordingPipeline` 协调 ASR、WAV 和整理，`HistoryStore` 负责历史提交和配额。`OutputMuteStateMachine`、`MenuConfigToggle` 和 `raceWithTimeout` 提供可离线验证的策略，CoreAudio、菜单与 AX 调用留在 App。
 
 ### App 会话与采集顺序
 
@@ -155,6 +156,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 `EchoConfig`、`ASRConfig`、`LLMConfig` 和 `HotkeyConfig` 逐字段解码，类型错误仍报错。
 
 - 数值配置超出范围时拒绝解码，错误包含字段路径。ASR：`vadThreshold` 为 0～1，`vadSilenceMs` 为 100～60000。LLM：`temperature` 为 0～2，`timeoutSeconds` 大于 0 且不超过 3600，这些浮点值须有限；`minCharsToPolish` 为 0～10000，`chunkPolishThresholdChars` 为 0～1000000，`chunkTargetChars` 为 1～100000，`maxConcurrentChunks` 为 1～32。顶层 `historyLimit` 为 1～100000，`keepAudioRecordings` 为 0～100000，`pasteRestoreDelayMs` 为 0～60000。
+- `chunkPolishThresholdChars` 为 0 时不分块。`chunkTargetChars` 解码接受 1～100000，分块计算使用至少 200 字的目标。`pasteRestoreDelayMs` 为 0～60000，实际调度至少 80 ms。
 - `MenuConfigToggle` 空闲时重载配置并修改副本，保存成功才应用切换并刷新配置时间。忙碌时只允许切换静音：读取磁盘最新配置，按当前菜单状态翻转该项并保存；只更新会话内的静音字段，不推进已应用的配置时间，回到空闲再重载其他改动。读取失败不覆盖文件，保存失败不改变开关或系统静音。
 - `silenceAutoStopSeconds` 为顶层整数秒，新装、缺省或 `null` 为 `60`，`0` 关闭，启用范围 `20...600`。越界及类型错误拒绝加载；配置文件入口另校验数字表示，拒绝 `20.0` 等可被 `JSONDecoder` 接受为整数的浮点写法。切换静音或热键模式重存时保留此字段，新值从下次录音生效。与百炼 `server_vad` 切句互不影响。
 - `hotkeyMode` 新装、缺省或 `null` 时为 `"hybrid"`，另一个合法值为 `"toggle"`。空闲时可勾选或取消「长按热键松手即停（短按仍为开关）」。切换前重读配置，保存成功后才更新内存配置、手势模式与 `appliedConfigDate`；保存失败则保留原模式并提示。
@@ -217,7 +219,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、推理档位、编号、接缝方向与长文分段提醒。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
 - `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
 
-LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应只读前 4096 字节做脱敏摘要，保留状态码。HTTP 200 的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
+LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应只读前 4096 字节做脱敏摘要，保留状态码。HTTP 200 每次请求的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。总量与单行上限可在包内注入，最小均为 1 字节。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
 
 `SSEChunkParser` 从 `delta.content` 或兼容的 `message.content` 取正文，按帧拼接，保留跨帧换行。`reasoning`、`reasoning_content` 和 `: keep-alive` 不计入进度或结果；思考帧中的空或 `null` 正文不推进计数，同帧有正文则只取正文。只有思考没有正文时报 `.emptyResponse`。思考期间仍可取消并关闭读取。
 
@@ -253,10 +255,11 @@ LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 
 
 ## 6. 离线门禁与 CI
 
-- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`bash -n scripts/install.sh`、`./scripts/build-app.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
+- 快速回归使用 `swift run echo-tests`；`--filter <pattern>` 或 `--filter=<pattern>` 按测试名子串筛选，忽略大小写，`--list` 只列名称。筛选无匹配返回 1，参数错误返回 2。覆盖率脚本始终无参数运行全套测试。
+- 交付前用 `bash -n` 逐个检查 `scripts/install.sh`、`scripts/build-app.sh`、`scripts/test-coverage.sh`、`scripts/sync-config.sh`，不执行安装或同步。再依次运行 `python3 -m unittest Tests/test_architecture.py`、`./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`./scripts/build-app.sh`、`git diff --check`。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
 - 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
 - 热键离线回归覆盖单对象与数组重存、去重和部分冲突、多槽转移和注册失败回退、软硬告警、400 ms 边界、启动取消、乱序释放及模式切换。CLI 检查 `doctor` 的多键展示与冲突诊断。
 - 离线回归覆盖新旧配置与重存、按模式和主机生成请求、固定前缀与词表保序、149/150/151 字边界、半句方向与列表合并、思考流取消及异常、段首泄漏和单块安全重试。CLI 回环检查实际双档请求，评测替身检查 `--translate`、模式与空译稿判定、报告换行和样本隔离。真实模型分档、首字延迟、改写与排版效果需另行联网验收。
 - 离线测试通过替身验证服务协议和失败处理，CLI 单字直译使用本机回环 HTTP 替身，收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。EchoCore 用合成 PCM 与模拟时钟验证短窗统计、双源切换、不同帧率下的起音与回落、语音确认和无声超时，另测菜单与浮窗提示优先级。覆盖率不包含 EchoApp；真实 URLSession 传输、系统热键、麦克风、浮窗刷新与跨应用粘贴仍需真机验证。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
-- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
+- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 45 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
