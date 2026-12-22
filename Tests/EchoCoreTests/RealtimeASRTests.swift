@@ -333,6 +333,58 @@ extension TestRunner {
             }
         }
 
+        await runTest("asrSpeechOnStalledFirstFrameCannotCertifySilenceAfterReconnect") {
+            let gate = TestGate()
+            defer { Task { await gate.open() } }
+            let first = TestSocket { socket, frame in
+                if frame == .update { socket.emit("session.updated") }
+                if case .audio = frame { await gate.wait() }
+            }
+            let second = TestSocket()
+            let client = SocketPlan(first, second).client()
+            let dir = root.appendingPathComponent(UUID().uuidString)
+            let file = dir.appendingPathComponent("entries.jsonl")
+            let recordings = dir.appendingPathComponent("recordings")
+            let store = HistoryStore(fileURL: file, recordingsDir: recordings, keepRecordings: 0)
+            let pipeline = RecordingPipeline(config: EchoConfig(), historyStore: store,
+                asrFactory: { _, _, _, _ in client },
+                polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
+            let head = Data(repeating: 1, count: 3200)
+            let tail = Data(repeating: 2, count: 3200)
+            try await pipeline.start(activeApp: nil)
+            await pipeline.appendAudio(head)
+            try await eventually("first PCM send did not stall") { await gate.waiting }
+            first.emit("input_audio_buffer.speech_started")
+            await pipeline.appendAudio(tail)
+            try await eventually("old connection did not observe speech with both frames pending") {
+                let d = await client.currentDiagnostics
+                return d.speechStartedCount == 1 && d.sentAudioBytes == 0 && d.pendingAudioBytes == head.count + tail.count
+            }
+            first.disconnect()
+            try await eventually("pending PCM not replayed") { second.frames == [.update, .audio(head), .audio(tail)] }
+            await gate.open()
+            do {
+                _ = try await pipeline.finishAndPolish()
+                throw TestFailure(description: "speech on the old socket allowed silent WAV deletion")
+            } catch PipelineFailure.asrFailed(let reason) {
+                try expect(reason == "识别连接异常", "wrong empty replay failure")
+            }
+
+            let result = try await client.finish()
+            let d = result.diagnostics
+            try expect(result.transcript.isEmpty && result.serverConfirmedFinish && !result.encounteredTransportError &&
+                       d.endReason == .confirmed && d.reconnects == 1 && !d.reconnectedAfterAudio &&
+                       d.speechStartedCount == 1 && d.sentAudioBytes == head.count + tail.count &&
+                       result.droppedAudioBytes == 0, "unexpected fault masked the empty replay")
+            let reopened = HistoryStore(fileURL: file, recordingsDir: recordings, keepRecordings: 0)
+            guard let entry = reopened.recent().first, let path = entry.audioPath else {
+                throw TestFailure(description: "ASR failure missing from disk")
+            }
+            let wav = recordings.appendingPathComponent("pending").appendingPathComponent(entry.id + ".wav")
+            try expect(entry.status == .asrFailed && entry.rawText.isEmpty && path == wav.path &&
+                       (try AudioFormat.readPCM16(from: wav)) == head + tail, "pending WAV missing or corrupted")
+        }
+
         await runTest("asrSendWatchdogRetainsHeadAndOnlyRunsDuringPCM") {
             let gate = TestGate()
             defer { Task { await gate.open() } }

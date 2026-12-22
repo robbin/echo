@@ -365,9 +365,8 @@ public actor RecordingPipeline {
         latency.endASR(ms: result.finishLatencyMs, reconnects: result.reconnectCount, diagnostics: diag)
         let raw = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let lostBytes = result.droppedAudioBytes + droppedBytes
-        // Replaying the entire backlog can recover everything, but silence without even a
-        // speech event after a reconnect is not enough evidence to delete the only WAV.
-        let uncertainSilence = raw.isEmpty && diag.reconnects > 0 && diag.speechStartedCount == 0
+        // Speech events span connections. Even confirmed replay cannot certify silence after a retry.
+        let uncertainSilence = raw.isEmpty && diag.reconnects > 0
         let incomplete = captureInterrupted || !result.serverConfirmedFinish || diag.protocolError
             || diag.unexpectedEarlyFinish || diag.reconnectedAfterAudio || result.encounteredTransportError
             || uncertainSilence || lostBytes > 0
