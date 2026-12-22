@@ -5,7 +5,7 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 
 ## [Unreleased]
 
-## [1.7.1] - 2026-12-22
+## [2.0.0] - 2026-12-22
 
 ### Added
 
@@ -133,8 +133,8 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 - Initial tagged macOS menu bar app with hotkey recording, realtime ASR, optional streaming polishing, personal vocabulary, local history and automatic paste.
 - Included local installation and one-way configuration sync scripts.
 
-[Unreleased]: https://github.com/robbin/echo/compare/v1.7.1...HEAD
-[1.7.1]: https://github.com/robbin/echo/compare/v1.7.0...v1.7.1
+[Unreleased]: https://github.com/robbin/echo/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/robbin/echo/compare/v1.7.0...v2.0.0
 [1.7.0]: https://github.com/robbin/echo/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/robbin/echo/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/robbin/echo/compare/v1.6.0...v1.6.1
