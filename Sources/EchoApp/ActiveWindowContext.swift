@@ -65,13 +65,39 @@ struct ActiveWindowContext {
                   !Task.isCancelled, AXIsProcessTrusted() else { return unavailable }
             let element = AXUIElementCreateApplication(pid)
             // Never substitute the main window when focused-window retrieval fails or times out.
-            guard let window = focusedWindow(element, deadline: deadline),
+            guard let window = elementAttribute(kAXFocusedWindowAttribute, of: element, deadline: deadline),
                   let title = attribute(kAXTitleAttribute, of: window, deadline: deadline) as? String,
-                  let focused = focusedWindow(element, deadline: deadline), CFEqual(focused, window),
+                  let focused = elementAttribute(kAXFocusedWindowAttribute, of: element, deadline: deadline),
+                  CFEqual(focused, window),
                   ContinuousClock.now < deadline else { return unavailable }
             // CoreAudio teardown can delay MainActor beyond the AX deadline.
             guard await currentFrontApp() == app, !Task.isCancelled else { return unavailable }
             return ActiveWindowContext(app: app, window: window, title: title)
+        }
+    }
+
+    /// Sample focus only at output time. Never fetch the field's value or enable an app's AX tree.
+    @MainActor
+    static func secureInputState(pid: pid_t) async -> SecureInputState {
+        let deadline = ContinuousClock.now + .milliseconds(50)
+        let probe = Task.detached(priority: .userInitiated) { () -> SecureInputState in
+            guard pid > 0, !Task.isCancelled, ContinuousClock.now < deadline, AXIsProcessTrusted() else {
+                return .unknown
+            }
+            let app = AXUIElementCreateApplication(pid)
+            guard let field = elementAttribute(kAXFocusedUIElementAttribute, of: app, deadline: deadline),
+                  let subrole = attribute(kAXSubroleAttribute, of: field, deadline: deadline) as? String,
+                  !subrole.isEmpty, subrole != kAXUnknownSubrole,
+                  let focused = elementAttribute(kAXFocusedUIElementAttribute, of: app, deadline: deadline),
+                  CFEqual(field, focused), !Task.isCancelled, ContinuousClock.now < deadline else { return .unknown }
+            return subrole == kAXSecureTextFieldSubrole ? .secure : .notSecure
+        }
+        return await withTaskCancellationHandler {
+            let state = await probe.value
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return .unknown }
+            return state
+        } onCancel: {
+            probe.cancel()
         }
     }
 
@@ -84,8 +110,9 @@ struct ActiveWindowContext {
         return value
     }
 
-    private static func focusedWindow(_ app: AXUIElement, deadline: ContinuousClock.Instant) -> AXUIElement? {
-        guard let value = attribute(kAXFocusedWindowAttribute, of: app, deadline: deadline),
+    private static func elementAttribute(_ name: String, of app: AXUIElement,
+                                         deadline: ContinuousClock.Instant) -> AXUIElement? {
+        guard let value = attribute(name, of: app, deadline: deadline),
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return unsafeBitCast(value, to: AXUIElement.self)
     }

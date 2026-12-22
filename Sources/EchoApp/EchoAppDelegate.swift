@@ -526,7 +526,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.overlay.showToast(warning, isError: true, duration: 4)
                     return
                 }
-                self.output(completion, session: session, reason: reason)
+                await self.output(completion, session: session, reason: reason)
             } catch {
                 guard self.activeSession?.id == id, !Task.isCancelled else { return }
                 session.log(.failed)
@@ -544,19 +544,46 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func output(_ completion: PipelineCompletion, session: ActiveSession, reason: StopReason) {
+    private func output(_ completion: PipelineCompletion, session: ActiveSession, reason: StopReason) async {
+        let decision: PasteDecision
+        var copyNotice = "前台应用已变化或无法确认，已复制（Cmd+V 粘贴）"
+        if session.sleptDuringPolishing {
+            decision = .slept
+        } else if reason == .silenceAutoStop {
+            decision = .silenceAutoStop
+        } else {
+            let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if let pid = session.targetPID, pid > 0, currentPID == pid {
+                if ClipboardPaster.isAccessibilityTrusted() {
+                    let input = await ActiveWindowContext.secureInputState(pid: pid)
+                    guard let checked = PasteDecision.afterProbe(
+                        input, targetPID: pid, isCurrent: activeSession?.id == session.id,
+                        cancelled: Task.isCancelled, slept: session.sleptDuringPolishing,
+                        frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    ) else { return }
+                    decision = checked
+                } else {
+                    decision = .copyNeedsAccessibility
+                }
+            } else {
+                let reason = session.targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
+                copyNotice = "\(reason)，已复制（Cmd+V 粘贴）"
+                decision = .copyAfterSwitch
+            }
+        }
+
         let warning = PasteOutcome.warning(usedRawFallback: completion.usedRawFallback,
                                            asrWarning: completion.entry.asrWarning)
         if let warning { lastErrorText = warning }
 
-        if session.sleptDuringPolishing {
+        let outcome: PasteOutcome
+        switch decision {
+        case .slept:
             session.log(completion.usedRawFallback ? .fallback : .ok)
             let message = "处理期间系统休眠，结果已保存至最近记录，未覆盖剪贴板"
             overlay.showToast(message + (warning.map { "。\($0)" } ?? ""), isError: warning != nil, duration: 4)
             return
-        }
-
-        if reason == .silenceAutoStop {
+        case .silenceAutoStop:
             let outcome: AutoStopOutcome
             if let pid = session.targetPID, pid > 0,
                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
@@ -576,25 +603,18 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let message = outcome.message(usedRawFallback: completion.usedRawFallback, asrWarning: completion.entry.asrWarning)
             overlay.showToast(message, isError: warning != nil, duration: 3.5)
             return
-        }
-
-        let targetPID = session.targetPID
-        let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let outcome: PasteOutcome
-        let copyNotice: String
-        if let targetPID, let currentPID, currentPID == targetPID {
+        case .copyAfterSwitch, .copyNeedsAccessibility:
+            let copied: PasteOutcome = decision == .copyAfterSwitch ? .copiedDueToAppSwitch : .copiedOnlyNeedsAccessibility
+            outcome = ClipboardPaster.copyToClipboard(completion.textToOutput) ? copied : .notPasted(.writeFailed)
+        case .secureInput:
+            outcome = .notPasted(.secureInput)
+        case .paste(let targetPID):
             outcome = ClipboardPaster.paste(completion.textToOutput, expectedPID: targetPID,
                                             restoreDelayMs: config.pasteRestoreDelayMs) { [weak self] in
                 guard let self, self.activeSession == nil, self.state == .idle else { return }
                 self.overlay.showToast("未能恢复原剪贴板，请检查剪贴板内容", isError: true,
                                        duration: 4, source: .clipboardRestore)
             }
-            copyNotice = "前台应用已变化或无法确认，已复制（Cmd+V 粘贴）"
-        } else {
-            let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
-            copyNotice = "\(reason)，已复制（Cmd+V 粘贴）"
-            outcome = ClipboardPaster.copyToClipboard(completion.textToOutput)
-                ? .copiedDueToAppSwitch : .notPasted(.writeFailed)
         }
         session.log(outcome.logStatus(usedRawFallback: completion.usedRawFallback))
         switch outcome {

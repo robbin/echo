@@ -307,8 +307,52 @@ extension TestRunner {
             }
         }
 
+        await runTest("clipboardProbeDiscardsStaleOrCancelledSessionBeforeSleepAndFocusChecks") {
+            for input in [SecureInputState.secure, .notSecure, .unknown] {
+                for (current, cancelled) in [(false, false), (true, true), (false, true)] {
+                    var checks: [String] = []
+                    func sleepCheck() -> Bool { checks.append("sleep"); return true }
+                    func focusCheck() -> pid_t? { checks.append("focus"); return 43 }
+                    let decision = PasteDecision.afterProbe(
+                        input, targetPID: 42, isCurrent: current, cancelled: cancelled,
+                        slept: sleepCheck(), frontmostPID: focusCheck()
+                    )
+                    try expect(decision == nil && checks.isEmpty, "obsolete task inspected or acted on a new session")
+                }
+            }
+        }
+
+        await runTest("clipboardProbeSleepAndPIDChangesOverrideSecureState") {
+            for input in [SecureInputState.secure, .notSecure, .unknown] {
+                for pid: pid_t? in [nil, 43, 42] {
+                    var checks: [String] = []
+                    func sleepCheck(_ slept: Bool) -> Bool { checks.append("sleep"); return slept }
+                    func focusCheck() -> pid_t? { checks.append("focus"); return pid }
+                    let slept = PasteDecision.afterProbe(
+                        input, targetPID: 42, isCurrent: true, cancelled: false,
+                        slept: sleepCheck(true), frontmostPID: focusCheck()
+                    )
+                    try expect(slept == .slept && checks == ["sleep"], "sleep must suppress both copy and paste")
+                    checks.removeAll()
+                    let decision = PasteDecision.afterProbe(
+                        input, targetPID: 42, isCurrent: true, cancelled: false,
+                        slept: sleepCheck(false), frontmostPID: focusCheck()
+                    )
+                    try expect(checks == ["sleep", "focus"], "missing or out-of-order post-probe checks")
+                    if pid != 42 {
+                        try expect(decision == .copyAfterSwitch, "stale focus result overrode PID fallback")
+                    } else if input == .secure {
+                        try expect(decision == .secureInput, "confirmed password field permitted clipboard access")
+                    } else {
+                        try expect(decision == .paste(42), "unknown or non-secure input blocked normal paste")
+                    }
+                }
+            }
+        }
+
         await runTest("clipboardProtectionMessagesPreserveWarningsAndLatencyStatus") {
             let messages: [(PasteIssue, String)] = [
+                (.secureInput, "当前为密码输入框，未粘贴，结果已保存至最近记录"),
                 (.unreadable, "无法备份当前剪贴板，未自动粘贴，结果已保存至最近记录"),
                 (.clipboardChanged, "剪贴板已变化，未自动粘贴，结果已保存至最近记录"),
                 (.writeFailed, "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"),

@@ -1,6 +1,29 @@
 import Foundation
 
+package enum SecureInputState: Sendable {
+    case secure, notSecure, unknown
+}
+
+package enum PasteDecision: Equatable {
+    case slept, silenceAutoStop
+    case copyAfterSwitch, copyNeedsAccessibility
+    case secureInput
+    case paste(pid_t)
+
+    // Read sleep and focus lazily: a stale task must not inspect the new session's target.
+    package static func afterProbe(
+        _ input: SecureInputState, targetPID: pid_t, isCurrent: Bool, cancelled: Bool,
+        slept: @autoclosure () -> Bool, frontmostPID: @autoclosure () -> pid_t?
+    ) -> Self? {
+        guard isCurrent, !cancelled else { return nil }
+        guard !slept() else { return .slept }
+        guard frontmostPID() == targetPID else { return .copyAfterSwitch }
+        return input == .secure ? .secureInput : .paste(targetPID)
+    }
+}
+
 package enum PasteIssue: String {
+    case secureInput = "当前为密码输入框，未粘贴，结果已保存至最近记录"
     case unreadable = "无法备份当前剪贴板，未自动粘贴，结果已保存至最近记录"
     case clipboardChanged = "剪贴板已变化，未自动粘贴，结果已保存至最近记录"
     case writeFailed = "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
@@ -9,7 +32,7 @@ package enum PasteIssue: String {
     package var isFailure: Bool {
         switch self {
         case .writeFailed, .rollbackFailed: return true
-        case .unreadable, .clipboardChanged: return false
+        case .secureInput, .unreadable, .clipboardChanged: return false
         }
     }
 
