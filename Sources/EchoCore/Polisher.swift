@@ -430,10 +430,16 @@ public final class OpenAICompatiblePolisher: Sendable {
         try Task.checkCancellation()
         guard response.statusCode == 200 else {
             var errorBody = Data()
-            for try await data in response.chunks {
-                try Task.checkCancellation()
-                errorBody.append(data.prefix(4096 - errorBody.count))
-                if errorBody.count == 4096 { break }
+            do {
+                for try await data in response.chunks {
+                    try Task.checkCancellation()
+                    errorBody.append(data.prefix(4096 - errorBody.count))
+                    if errorBody.count == 4096 { break }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // The body is optional diagnostic context. A broken stream must not mask the HTTP status.
             }
             try Task.checkCancellation()
             // Even a stripped retry may receive an error echoing the first request.

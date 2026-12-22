@@ -46,7 +46,10 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 每次录音独占引擎、转换器与 `AudioLevelBridge`。输入节点输出为 1～8 声道 Float32 时，先连接 `AVAudioSinkNode`，复核输出格式后用 `format: nil` 安装录音 tap。双路启动抛错时完整停止失败实例，清空桥接，用新引擎和新音频流重试一次纯 `installTap`。其他格式直接走纯 tap。
 - `CaptureSession` 在主执行器管理引擎和监听器。tap 回调只同步借用输入缓冲区，在 `OSAllocatedUnfairLock<TapState>` 锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
 - 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。
-- `AudioMuteController` 管理延迟静音及 CoreAudio 访问，`OutputMuteStateMachine` 仅记录 Echo 成功静音的通道。优先使用主通道；不可设时按输出流配置累计声道数，最多探测 64 个通道，未知时回退 1、2，仅操作可设通道。恢复时跳过已解除静音或不再可设的通道；在线设备最多尝试两次，仅保留持续失败的通道并提示。离线即清空状态。下次静音前重新检查，若切换了默认输出则尝试释放旧设备一次，随后独立处理新设备。
+- `AudioMuteController` 管理延迟静音及 CoreAudio 访问，`OutputMuteStateMachine` 仅记录原先未静音且 CoreAudio 已接受 Echo 静音写入的通道。优先使用主通道；不可设时按输出流配置累计声道数，最多探测 64 个通道，未知时回退 1、2，仅对可设通道发起静音。
+- `deviceAvailability` 读取 `kAudioDevicePropertyDeviceIsAlive`。成功且非零为在线；成功但为零、`kAudioHardwareBadObjectError` 或 `kAudioHardwareBadDeviceError` 为离线；其他查询错误为未知。确认离线才放弃该设备的恢复记录。
+- 静音写入可能异步生效。恢复时只要设备在线或状态未知，就直接对每个已记录通道写入解除静音，不按静音读数或可设性筛选。最多两轮，仅移除写入成功的通道；仍有失败且设备未确认离线，保留失败通道并提示。
+- 下次录音前，若默认输出已切换，尝试释放旧设备剩余通道一次，随后清除旧记录，独立处理新设备。若默认设备未变，仅在确认在线且读到某通道已解除静音时移除该通道的旧记录，允许本次重新静音。状态未知、读数不可用或仍静音时保留记录。
 
 ### 静默自动结束与休眠保护
 
@@ -155,7 +158,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 `EchoConfig`、`ASRConfig`、`LLMConfig` 和 `HotkeyConfig` 逐字段解码，类型错误仍报错。
 
-- 数值配置超出范围时拒绝解码，错误包含字段路径。ASR：`vadThreshold` 为 0～1，`vadSilenceMs` 为 100～60000。LLM：`temperature` 为 0～2，`timeoutSeconds` 大于 0 且不超过 3600，这些浮点值须有限；`minCharsToPolish` 为 0～10000，`chunkPolishThresholdChars` 为 0～1000000，`chunkTargetChars` 为 1～100000，`maxConcurrentChunks` 为 1～32。顶层 `historyLimit` 为 1～100000，`keepAudioRecordings` 为 0～100000，`pasteRestoreDelayMs` 为 0～60000。
+- 数值配置超出范围时拒绝解码，错误包含字段路径。ASR 按[百炼实时识别协议](https://www.alibabacloud.com/help/en/model-studio/qwen-asr-realtime-client-events)校验：`vadThreshold` 为 `-1.0...1.0` 的有限数，`vadSilenceMs` 为 `200...6000` 的整数毫秒。LLM：`temperature` 为 0～2，`timeoutSeconds` 大于 0 且不超过 3600，这些浮点值须有限；`minCharsToPolish` 为 0～10000，`chunkPolishThresholdChars` 为 0～1000000，`chunkTargetChars` 为 1～100000，`maxConcurrentChunks` 为 1～32。顶层 `historyLimit` 为 1～100000，`keepAudioRecordings` 为 0～100000，`pasteRestoreDelayMs` 为 0～60000。
 - `chunkPolishThresholdChars` 为 0 时不分块。`chunkTargetChars` 解码接受 1～100000，分块计算使用至少 200 字的目标。`pasteRestoreDelayMs` 为 0～60000，实际调度至少 80 ms。
 - `MenuConfigToggle` 空闲时重载配置并修改副本，保存成功才应用切换并刷新配置时间。忙碌时只允许切换静音：读取磁盘最新配置，按当前菜单状态翻转该项并保存；只更新会话内的静音字段，不推进已应用的配置时间，回到空闲再重载其他改动。读取失败不覆盖文件，保存失败不改变开关或系统静音。
 - `silenceAutoStopSeconds` 为顶层整数秒，新装、缺省或 `null` 为 `60`，`0` 关闭，启用范围 `20...600`。越界及类型错误拒绝加载；配置文件入口另校验数字表示，拒绝 `20.0` 等可被 `JSONDecoder` 接受为整数的浮点写法。切换静音或热键模式重存时保留此字段，新值从下次录音生效。与百炼 `server_vad` 切句互不影响。
@@ -219,7 +222,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、推理档位、编号、接缝方向与长文分段提醒。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
 - `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
 
-LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应只读前 4096 字节做脱敏摘要，保留状态码。HTTP 200 每次请求的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。总量与单行上限可在包内注入，最小均为 1 字节。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
+LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应最多读前 4096 字节做脱敏摘要；中途断流仍保留已收到的状态码，任务取消或 `CancellationError` 则按取消处理。HTTP 200 每次请求的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。总量与单行上限可在包内注入，最小均为 1 字节。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
 
 `SSEChunkParser` 从 `delta.content` 或兼容的 `message.content` 取正文，按帧拼接，保留跨帧换行。`reasoning`、`reasoning_content` 和 `: keep-alive` 不计入进度或结果；思考帧中的空或 `null` 正文不推进计数，同帧有正文则只取正文。只有思考没有正文时报 `.emptyResponse`。思考期间仍可取消并关闭读取。
 
@@ -251,7 +254,7 @@ LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 
 - 留底与展示解耦：历史与顶层普通录音默认配额均为 1000 条，菜单栏下拉仅渲染最新 20 条（总数超过 20 时显示 `最近记录（20 / 总数）`）。当天记录显示 `HH:mm`，跨天显示 `MM-dd HH:mm`，按 `Calendar.current.isDateInToday` 判断。
 - `scripts/build-app.sh` 仅生成当前工作区的 `build/Echo.app`。`scripts/install.sh` 默认测试、打包并安装到 `/Applications/Echo.app`，保留 `--skip-tests`、`--no-launch` 和 `--dest <目录>`。先在目标目录中创建私有临时目录，用 `ditto` 复制并验证签名。按应用包路径匹配正在运行的实例，通过 `NSRunningApplication.terminate()` 请求正常退出，让 App 完成退出清理。最多等约 8 秒，超时或发现目标实例重新启动则中止，不强杀。
 - 退出等待结束后，交换前用 `lstat` 复核目标，拒绝符号链接、非目录或缺少可执行 `Contents/MacOS/Echo` 的旧包。安装使用同卷 `renamex_np`：已有包时以 `RENAME_SWAP` 同时交换新旧包，首次安装以 `RENAME_EXCL` 防止覆盖。交换失败时旧包仍在原位，不降级为先删后拷；退出时清理临时目录。签名与替换成功后才按选项启动应用。
-- 多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。`--dry-run` 直接预览；实际拉取使用 `umask 077` 和本地 `0700` 暂存目录，不同步远端权限。先检查配置 JSON 语法，再以 `0600` 逐个原子替换本地文件。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
+- 多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。预览与实际拉取均使用 `rsync -c` 做内容校验，`--dry-run` 直接与本地文件比较；实际拉取使用 `umask 077` 和本地 `0700` 暂存目录，不同步远端权限。先检查配置 JSON 语法，拒绝 `NaN`、`Infinity` 和 `-Infinity`，再以 `0600` 逐个原子替换本地文件。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
 
 ## 6. 离线门禁与 CI
 

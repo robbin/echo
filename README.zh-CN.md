@@ -257,7 +257,7 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 | `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime` | WebSocket 地址，须有主机名，不含用户名或密码；支持 `ws` 和 `wss`，远端请用 `wss` |
 | `asr.model` | `"qwen3-asr-flash-realtime"` | 模型名。只修改此字段不会改写端点地址中的模型参数 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
-| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度（0～1）与静默切句时长（100～60000 毫秒） |
+| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测阈值（`-1.0`～`1.0`，越低越灵敏）与静默切句时长（200～6000 毫秒） |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
 | `llm.baseUrl` | `https://ollama.com/v1` | HTTP(S) 接口根地址，须有主机名，不含用户名、密码、查询参数或片段。Echo 追加 `/chat/completions` |
 | `llm.model` | `"deepseek-v4.1-flash"` | 服务商的模型标识 |

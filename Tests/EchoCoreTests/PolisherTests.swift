@@ -58,6 +58,20 @@ private struct TestTransport: LLMHTTPTransport {
     }
 }
 
+private struct InterruptedErrorPage: LLMHTTPTransport {
+    let body: Data
+    let failure: Error
+    let cancelled = Flag()
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.yield(body)
+            continuation.finish(throwing: failure)
+        }
+        return LLMHTTPStream(statusCode: 503, contentType: "text/html", chunks: chunks) { cancelled.set() }
+    }
+}
+
 struct FixedHTTP: LLMHTTPTransport {
     var status = 200
     var contentType = "application/json"
@@ -812,18 +826,8 @@ extension TestRunner {
         }
 
         await runTest("largeHTTPErrorPreservesStatusDespiteTinyResponseLimit") {
-            struct ErrorPage: LLMHTTPTransport {
-                let cancelled = Flag()
-
-                func stream(for request: URLRequest) async throws -> LLMHTTPStream {
-                    let chunks = AsyncThrowingStream<Data, Error> { continuation in
-                        continuation.yield(Data(repeating: 0x61, count: 8192))
-                        continuation.finish(throwing: URLError(.networkConnectionLost))
-                    }
-                    return LLMHTTPStream(statusCode: 503, contentType: "text/html", chunks: chunks) { cancelled.set() }
-                }
-            }
-            let http = ErrorPage()
+            // A read past the 4096-byte cap would observe cancellation instead of HTTP 503.
+            let http = InterruptedErrorPage(body: Data(repeating: 0x61, count: 8192), failure: CancellationError())
             let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
                                                     transport: http, maxResponseBytes: 1)
             do {
@@ -831,6 +835,25 @@ extension TestRunner {
                 throw TestFailure(description: "HTTP error accepted")
             } catch PolishError.httpError(let status, _) {
                 try expect(status == 503 && http.cancelled.isSet, "lost HTTP status or did not stop after prefix")
+            }
+        }
+
+        await runTest("interruptedHTTPErrorBodyPreservesStatusUnlessCancelled") {
+            let body = Data(#"{"error":{"message":"partial"#.utf8)
+            for failure: Error in [URLError(.networkConnectionLost), CancellationError()] {
+                let http = InterruptedErrorPage(body: body, failure: failure)
+                let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                        transport: http)
+                do {
+                    _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                    throw TestFailure(description: "interrupted error page accepted")
+                } catch PolishError.httpError(let status, let summary) {
+                    try expect(!(failure is CancellationError) && status == 503 && !summary.contains("partial"),
+                               "masked cancellation, lost status or exposed incomplete body")
+                } catch is CancellationError {
+                    try expect(failure is CancellationError, "disconnect treated as task cancellation")
+                }
+                try expect(http.cancelled.isSet, "interrupted error stream not closed")
             }
         }
 

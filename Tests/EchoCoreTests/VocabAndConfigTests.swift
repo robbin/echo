@@ -621,10 +621,21 @@ extension TestRunner {
             }
         }
 
+        await runTest("negativeVADThresholdReachesDashScopeUnchanged") {
+            let json = Data(#"{"asr":{"vadThreshold":-0.2,"vadSilenceMs":200}}"#.utf8)
+            let config = try JSONDecoder().decode(EchoConfig.self, from: json)
+            let update = try RealtimeEventParser.buildSessionUpdatePayload(config: config.asr, corpusText: "")
+            let payload = try JSONSerialization.jsonObject(with: Data(update.utf8)) as? [String: Any]
+            let session = payload?["session"] as? [String: Any]
+            let vad = session?["turn_detection"] as? [String: Any]
+            try expect(vad?["threshold"] as? Double == -0.2 && vad?["silence_duration_ms"] as? Int == 200,
+                       "VAD values changed between config and session.update")
+        }
+
         await runTest("numericConfigChecksBoundsWithFullCodingPath") {
             let cases: [(String, String, String, String, String)] = [
-                ("asr.vadThreshold", "-0.01", "0", "1", "1.01"),
-                ("asr.vadSilenceMs", "99", "100", "60000", "60001"),
+                ("asr.vadThreshold", "-1.01", "-1.0", "1.0", "1.01"),
+                ("asr.vadSilenceMs", "199", "200", "6000", "6001"),
                 ("llm.temperature", "-0.1", "0", "2", "2.01"),
                 ("llm.timeoutSeconds", "0", "0.001", "3600", "3600.1"),
                 ("llm.minCharsToPolish", "-1", "0", "10000", "10001"),

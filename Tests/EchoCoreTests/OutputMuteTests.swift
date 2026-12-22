@@ -3,7 +3,9 @@ import Foundation
 
 private final class TestOutput: OutputAudioDeviceAccess {
     var current: UInt32? = 1
-    var online: Set<UInt32> = [1, 2]
+    var availability: [UInt32: OutputDeviceAvailability] = [1: .alive, 2: .alive]
+    var delayedReadback = false
+    var channelQueries = 0
     var channels = 2
     var settable: Set<UInt32> = [0]
     var unreadable: Set<UInt32> = []
@@ -12,11 +14,18 @@ private final class TestOutput: OutputAudioDeviceAccess {
     var writes: [String] = []
 
     func defaultOutputDeviceID() -> UInt32? { current }
-    func isDeviceAlive(_ deviceID: UInt32) -> Bool { online.contains(deviceID) }
+    func deviceAvailability(_ deviceID: UInt32) -> OutputDeviceAvailability {
+        availability[deviceID] ?? .unknown
+    }
     func outputChannelCount(for deviceID: UInt32) -> Int { channels }
-    func isMuteSettable(deviceID: UInt32, element: UInt32) -> Bool { settable.contains(element) }
+    func isMuteSettable(deviceID: UInt32, element: UInt32) -> Bool {
+        channelQueries += 1
+        return settable.contains(element)
+    }
     func isMuted(deviceID: UInt32, element: UInt32) -> Bool? {
-        unreadable.contains(element) ? nil : muted[deviceID, default: []].contains(element)
+        channelQueries += 1
+        if unreadable.contains(element) { return nil }
+        return !delayedReadback && muted[deviceID, default: []].contains(element)
     }
 
     func setMute(_ value: Bool, deviceID: UInt32, element: UInt32) -> Bool {
@@ -37,16 +46,76 @@ extension TestRunner {
             let audio = TestOutput()
             var machine = OutputMuteStateMachine(access: audio)
             machine.applyMuteNow()
-            audio.online.remove(1)
+            audio.availability[1] = .offline
             try expect(machine.restoreIfNeeded(), "offline output retained a failure")
-            audio.online.insert(1)
+            audio.availability[1] = .alive
             try expect(machine.restoreIfNeeded() && audio.writes == ["1:0:true"], "stale state survived reconnect")
             audio.current = 2
             machine.applyMuteNow()
             try expect(audio.muted[2] == [0] && machine.restoreIfNeeded(), "new output was blocked")
         }
 
-        await runTest("muteRetriesOnlyOwnedChannelsStillMutedAndWritable") {
+        await runTest("muteImmediateRestoreCountersAnAcceptedButNotYetVisibleWrite") {
+            let audio = TestOutput()
+            audio.delayedReadback = true
+            var machine = OutputMuteStateMachine(access: audio)
+            machine.applyMuteNow()
+            try expect(audio.muted[1] == [0] && audio.isMuted(deviceID: 1, element: 0) == false, "stale read fixture")
+            audio.channelQueries = 0
+            try expect(machine.restoreIfNeeded(), "immediate restore failed")
+            audio.delayedReadback = false
+            try expect(audio.channelQueries == 0 && audio.writes == ["1:0:true", "1:0:false"],
+                       "stale read suppressed the matching unmute")
+            try expect(audio.muted[1] == [], "pending mute was not countermanded")
+        }
+
+        await runTest("muteRestoreRetainsOwnershipAcrossTransientQueryAndWriteFailures") {
+            for availability in [OutputDeviceAvailability.alive, .unknown] {
+                let audio = TestOutput()
+                var machine = OutputMuteStateMachine(access: audio)
+                machine.applyMuteNow()
+                audio.availability[1] = availability
+                audio.settable = []
+                audio.unreadable = [0]
+                audio.failures = [0: 2]
+                audio.channelQueries = 0
+                try expect(!machine.restoreIfNeeded(), "transient errors discarded ownership")
+                try expect(audio.channelQueries == 0 && audio.writes == ["1:0:true", "1:0:false", "1:0:false"],
+                           "restore depended on channel queries or skipped retries")
+                try expect(machine.restoreIfNeeded() && audio.writes.count == 4 && audio.muted[1] == [],
+                           "failed unmute did not survive for the next attempt")
+                try expect(machine.restoreIfNeeded() && audio.writes.count == 4, "successful retry retained ownership")
+            }
+        }
+
+        await runTest("muteReconciliationRequiresConfirmedExternalUnmute") {
+            let audio = TestOutput()
+            var machine = OutputMuteStateMachine(access: audio)
+            machine.applyMuteNow()
+            audio.failures = [0: 2]
+            try expect(!machine.restoreIfNeeded(), "missing pending restore")
+            audio.writes = []
+            audio.current = nil
+            machine.applyMuteNow()
+            audio.current = 1
+            audio.availability[1] = .unknown
+            audio.delayedReadback = true
+            machine.applyMuteNow()
+            audio.availability[1] = .alive
+            audio.unreadable = [0]
+            audio.settable = []
+            machine.applyMuteNow()
+            try expect(audio.writes.isEmpty, "uncertain status caused duplicate mute")
+            audio.current = 2
+            audio.settable = [0]
+            audio.unreadable = []
+            audio.availability[1] = .unknown
+            machine.applyMuteNow()
+            try expect(audio.writes == ["1:0:false", "2:0:true"], "switch skipped the old device release")
+            try expect(machine.restoreIfNeeded() && audio.muted[2] == [], "failed to restore new device")
+        }
+
+        await runTest("muteRetriesOnlyFailedWritesOnOwnedChannels") {
             let audio = TestOutput()
             audio.channels = 8
             audio.settable = [1, 2, 3, 4, 5, 7, 8]
@@ -61,10 +130,11 @@ extension TestRunner {
             audio.failures = [2: 1, 8: 2]
             audio.writes = []
             try expect(!machine.restoreIfNeeded(), "two failures silently discarded")
-            try expect(audio.writes == ["1:2:false", "1:8:false", "1:2:false", "1:8:false"], "wrong retries")
+            try expect(audio.writes == ["1:1:false", "1:2:false", "1:4:false", "1:8:false", "1:2:false", "1:8:false"],
+                       "missed owned channels or repeated a successful write")
             audio.writes = []
             try expect(machine.restoreIfNeeded() && audio.writes == ["1:8:false"], "did not retain just failures")
-            try expect(audio.muted[1] == [3, 4], "modified user mute or unavailable channel")
+            try expect(audio.muted[1] == [3], "modified a pre-existing user mute or abandoned an owned channel")
         }
 
         await runTest("muteReconcilesExternalChangesAndSwitchesDespiteFailedRestore") {
@@ -99,7 +169,7 @@ extension TestRunner {
             audio.settable = [2, 3]
             var machine = OutputMuteStateMachine(access: audio)
             machine.applyMuteNow()
-            audio.online.remove(1)
+            audio.availability[1] = .offline
             audio.current = 2
             machine.applyMuteNow()
             try expect(audio.writes == ["1:2:true", "2:2:true"], "offline device or stereo fallback mishandled")

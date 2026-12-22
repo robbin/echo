@@ -57,10 +57,10 @@ public struct ASRConfig: Codable, Equatable, Sendable {
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
         vadThreshold = try c.number(.vadThreshold, default: defaults.vadThreshold,
-                                    requirement: "0.0...1.0 范围内的有限数值") {
-            $0.isFinite && (0.0...1.0).contains($0)
+                                    requirement: "-1.0...1.0 范围内的有限数值") {
+            $0.isFinite && (-1.0...1.0).contains($0)
         }
-        vadSilenceMs = try c.integer(.vadSilenceMs, default: defaults.vadSilenceMs, in: 100...60_000)
+        vadSilenceMs = try c.integer(.vadSilenceMs, default: defaults.vadSilenceMs, in: 200...6_000)
     }
 
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {

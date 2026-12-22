@@ -68,7 +68,7 @@ if [[ -z "$SOURCE_HOST" ]]; then
 fi
 
 umask 077
-RSYNC_ARGS=(-rlzt --no-perms --itemize-changes)
+RSYNC_ARGS=(-rlztc --no-perms --itemize-changes)
 if [[ "$DRY_RUN" == true ]]; then
   RSYNC_ARGS+=(--dry-run)
 fi
@@ -107,7 +107,15 @@ for name in "${files[@]}"; do
   fi
 done
 if [[ "$VOCAB_ONLY" == false && -f "$stage/config.json" ]]; then
-  if ! python3 -m json.tool "$stage/config.json" >/dev/null 2>&1; then
+  if ! python3 -c '
+import json, sys
+
+def reject_constant(value):
+    raise ValueError(value)
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    json.load(source, parse_constant=reject_constant)
+' "$stage/config.json" >/dev/null 2>&1; then
     echo "Error: invalid config.json; local files unchanged." >&2
     exit 1
   fi

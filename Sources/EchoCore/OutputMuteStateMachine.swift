@@ -1,15 +1,19 @@
 import Foundation
 
+package enum OutputDeviceAvailability: Sendable {
+    case alive, offline, unknown
+}
+
 package protocol OutputAudioDeviceAccess {
     func defaultOutputDeviceID() -> UInt32?
-    func isDeviceAlive(_ deviceID: UInt32) -> Bool
+    func deviceAvailability(_ deviceID: UInt32) -> OutputDeviceAvailability
     func outputChannelCount(for deviceID: UInt32) -> Int
     func isMuteSettable(deviceID: UInt32, element: UInt32) -> Bool
     func isMuted(deviceID: UInt32, element: UInt32) -> Bool?
     func setMute(_ muted: Bool, deviceID: UInt32, element: UInt32) -> Bool
 }
 
-/// Owned by the app's main actor. Track only channels Echo actually changed.
+/// Owned by the app's main actor. Track only channels whose mute writes CoreAudio accepted.
 package struct OutputMuteStateMachine {
     private struct SavedMuteState {
         let deviceID: UInt32
@@ -32,54 +36,54 @@ package struct OutputMuteStateMachine {
         savedState = nil
     }
 
-    /// A failed read is not evidence that an owned channel is unmuted.
-    private func needsRestore(_ deviceID: UInt32, _ element: UInt32) -> Bool {
-        access.isMuteSettable(deviceID: deviceID, element: element)
-            && access.isMuted(deviceID: deviceID, element: element) != false
-    }
-
     @discardableResult
     package mutating func restoreIfNeeded() -> Bool {
         guard var state = savedState else { return true }
         for _ in 0..<2 {
-            guard access.isDeviceAlive(state.deviceID) else {
+            guard access.deviceAvailability(state.deviceID) != .offline else {
                 reset()
                 return true
             }
-            state.elements.removeAll {
-                !needsRestore(state.deviceID, $0) || access.setMute(false, deviceID: state.deviceID, element: $0)
-            }
-            if state.elements.isEmpty { break }
-        }
-        if !state.elements.isEmpty && access.isDeviceAlive(state.deviceID) {
-            state.elements.removeAll { !needsRestore(state.deviceID, $0) }
-            if !state.elements.isEmpty {
-                savedState = state
-                return false
+            // CoreAudio may still report the pre-mute value. Always send the matching unmute.
+            state.elements.removeAll { access.setMute(false, deviceID: state.deviceID, element: $0) }
+            if state.elements.isEmpty {
+                reset()
+                return true
             }
         }
-        reset()
-        return true
+        if access.deviceAvailability(state.deviceID) == .offline {
+            reset()
+            return true
+        }
+        savedState = state
+        return false
     }
 
     private mutating func reconcileBeforeMute(defaultID: UInt32?) {
         guard var state = savedState else { return }
-        reset()
-        guard access.isDeviceAlive(state.deviceID) else { return }
-        state.elements.removeAll { !needsRestore(state.deviceID, $0) }
-        if let defaultID, defaultID != state.deviceID {
+        let availability = access.deviceAvailability(state.deviceID)
+        guard availability != .offline else {
+            reset()
+            return
+        }
+        // A failed default-device lookup does not establish a switch.
+        guard let defaultID else { return }
+        if defaultID != state.deviceID {
             for element in state.elements {
                 _ = access.setMute(false, deviceID: state.deviceID, element: element)
             }
-        } else if !state.elements.isEmpty {
-            savedState = state
+            reset()
+        } else if availability == .alive {
+            // Only a new recording can interpret an external unmute as relinquishing ownership.
+            state.elements.removeAll { access.isMuted(deviceID: state.deviceID, element: $0) == false }
+            savedState = state.elements.isEmpty ? nil : state
         }
     }
 
     package mutating func applyMuteNow() {
         let current = access.defaultOutputDeviceID()
         reconcileBeforeMute(defaultID: current)
-        guard let deviceID = current, access.isDeviceAlive(deviceID) else { return }
+        guard let deviceID = current, access.deviceAvailability(deviceID) == .alive else { return }
         let candidates: [UInt32]
         if access.isMuteSettable(deviceID: deviceID, element: 0) {
             candidates = [0]

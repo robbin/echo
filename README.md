@@ -161,8 +161,8 @@ Edit `~/.config/echo/config.json` or set `ECHO_CONFIG_DIR` to use another direct
 | `asr.model` | `"qwen3-asr-flash-realtime"` | Model name. Changing this field alone does not rewrite the model in the endpoint URL. |
 | `asr.apiKey` | `""` | A nonblank key takes priority over the environment. |
 | `asr.apiKeyEnv` | `"DASHSCOPE_API_KEY"` | Name of the fallback environment variable. |
-| `asr.vadThreshold` | `0.2` | Server voice activity threshold, 0–1. |
-| `asr.vadSilenceMs` | `800` | Server pause for ending an utterance, 100–60000 ms (integer). Does not stop recording. |
+| `asr.vadThreshold` | `0.2` | Server voice activity threshold, `-1.0` to `1.0`. Lower values increase sensitivity. |
+| `asr.vadSilenceMs` | `800` | Server pause for ending an utterance, 200–6000 ms (integer). Does not stop recording. |
 
 ### Polishing and translation (`llm`)
 

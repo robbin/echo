@@ -60,7 +60,7 @@ private struct CoreAudioOutput: OutputAudioDeviceAccess {
         return deviceID
     }
 
-    func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
+    func deviceAvailability(_ deviceID: AudioDeviceID) -> OutputDeviceAvailability {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceIsAlive,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -68,7 +68,11 @@ private struct CoreAudioOutput: OutputAudioDeviceAccess {
         )
         var alive: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        return AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) == noErr && alive != 0
+        switch AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) {
+        case noErr: return alive == 0 ? .offline : .alive
+        case kAudioHardwareBadObjectError, kAudioHardwareBadDeviceError: return .offline
+        default: return .unknown
+        }
     }
 
     func outputChannelCount(for deviceID: AudioDeviceID) -> Int {
