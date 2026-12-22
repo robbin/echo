@@ -14,6 +14,7 @@ package struct LatencyLog: Sendable {
     let llmMs: Int?
     let reconnects: Int
     let chunks: Int
+    let diagnostics: ASRDiagnostics?
 
     package var line: String {
         let posix = Locale(identifier: "en_US_POSIX")
@@ -22,8 +23,16 @@ package struct LatencyLog: Sendable {
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let dur = duration.map { String(format: "%.1fs", locale: posix, $0) } ?? "-"
         func ms(_ value: Int?) -> String { value.map { "\($0)ms" } ?? "-" }
-        return "\(formatter.string(from: date)) | \(status.rawValue) | dur=\(dur) | total=\(totalMs)ms"
+        let base = "\(formatter.string(from: date)) | \(status.rawValue) | dur=\(dur) | total=\(totalMs)ms"
             + " | asr=\(ms(asrMs)) | llm=\(ms(llmMs)) | reconnect=\(reconnects) | chunks=\(chunks)"
+        guard let d = diagnostics else { return base }
+        func number(_ value: Int?) -> String { value.map(String.init) ?? "-" }
+        let ready = d.readyMs.map { "\($0)(\(d.readyVia == .ack ? "ack" : "fb"))" } ?? "-"
+        let net = d.netError ?? d.httpStatus.map { "http_\($0)" } ?? "-"
+        return base + " | asr_end=\(d.endReason.rawValue) | phase=\(d.phase.rawValue) | att=\(d.attempts)"
+            + " | open=\(number(d.openMs)) | ready=\(ready) | tx=\(d.sentAudioBytes) | pend=\(d.pendingAudioBytes)"
+            + " | drop=\(d.droppedQueueBytes + d.feedDroppedBytes) | fin=\(d.finishTx.rawValue)/\(d.receivedFinished ? 1 : 0)"
+            + " | ack=\(number(d.finishAckMs)) | ws=\(number(d.peerCloseCode)) | net=\(net)"
     }
 
     /// Called only on the App's serial log queue. A broken log must not affect the session.
@@ -41,9 +50,12 @@ package struct LatencyLog: Sendable {
                   fchmod(fd, 0o600) == 0 else { return }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             // Bound the read even if the log was replaced with an oversized or damaged file.
-            let offset = max(0, info.st_size - 512 * 1024)
+            let window = 1024 * 1024
+            let offset = max(0, info.st_size - off_t(window))
             try file.seek(toOffset: UInt64(offset))
-            let data = try file.read(upToCount: 512 * 1024) ?? Data()
+            var data = try file.read(upToCount: window) ?? Data()
+            // Discard the truncated prefix before UTF-8 decoding (even a code point may be split).
+            if offset > 0 { data = data.drop(while: { $0 != 0x0a }).dropFirst() }
             let old = String(data: data, encoding: .utf8) ?? ""
             let lines = old.split(separator: "\n")
             if offset > 0 || lines.count >= 1000 || (!data.isEmpty && !old.hasSuffix("\n")) {
@@ -68,6 +80,7 @@ package final class RecordingLatency: @unchecked Sendable {
     private var asrMs: Int?
     private var llmMs: Int?
     private var reconnects = 0
+    private var diagnostics: ASRDiagnostics?
     private var chunks = 0
     private var finished = false
 
@@ -94,10 +107,23 @@ package final class RecordingLatency: @unchecked Sendable {
         }
     }
 
-    package func endASR(ms: Int? = nil, reconnects: Int = 0) {
+    // App cancellation (including termination) can freeze the log before finish() unwinds.
+    package func observeASR(_ snapshot: ASRDiagnostics) {
+        lock.withLock {
+            diagnostics = snapshot.withFeedDropped(diagnostics?.feedDroppedBytes ?? 0)
+            reconnects = snapshot.reconnects
+        }
+    }
+
+    func observeFeedDrop(_ bytes: Int) {
+        lock.withLock { diagnostics?.feedDroppedBytes = bytes }
+    }
+
+    package func endASR(ms: Int? = nil, reconnects: Int = 0, diagnostics: ASRDiagnostics? = nil) {
         lock.withLock {
             asrMs = ms ?? elapsed(asrStart, to: .now)
             self.reconnects = reconnects
+            self.diagnostics = diagnostics
         }
     }
 
@@ -126,7 +152,7 @@ package final class RecordingLatency: @unchecked Sendable {
             finished = true
             return LatencyLog(date: date, status: status, duration: duration, totalMs: elapsed(stoppedAt, to: now) ?? 0,
                               asrMs: asrMs ?? elapsed(asrStart, to: now), llmMs: llmMs ?? elapsed(llmStart, to: now),
-                              reconnects: reconnects, chunks: chunks)
+                              reconnects: reconnects, chunks: chunks, diagnostics: diagnostics)
         }
     }
 }

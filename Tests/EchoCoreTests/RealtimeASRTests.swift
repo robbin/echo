@@ -30,14 +30,17 @@ private final class TestSocket: RealtimeWebSocketTask, @unchecked Sendable {
     private var didCancel = false
     private let receiveGate: TestGate?
     private let onSend: SendHook
+    let transportSnapshot: WebSocketTransportSnapshot
     var frames: [SentFrame] { lock.withLock { sent } }
     var resumed: Bool { lock.withLock { didResume } }
     var cancelled: Bool { lock.withLock { didCancel } }
 
-    init(receiveGate: TestGate? = nil, onSend: @escaping SendHook = { socket, frame in
+    init(receiveGate: TestGate? = nil, snapshot: WebSocketTransportSnapshot = WebSocketTransportSnapshot(),
+         onSend: @escaping SendHook = { socket, frame in
         if frame == .update { socket.emit("session.updated") }
         if frame == .finish { socket.emit("session.finished") }
     }) {
+        transportSnapshot = snapshot
         self.receiveGate = receiveGate
         self.onSend = onSend
     }
@@ -86,13 +89,16 @@ private final class SocketPlan: @unchecked Sendable {
 
     func client(
         config: ASRConfig = ASRConfig(apiKey: "fixture"),
-        handshake: UInt64 = 0, confirm: UInt64 = 10_000, reconnect: UInt64 = 0
+        handshake: UInt64 = 0, confirm: UInt64 = 10_000, reconnect: UInt64 = 0,
+        connect: UInt64 = 2500, stall: UInt64 = 3000, ready: Double = 4, latency: RecordingLatency? = nil
     ) -> DashScopeRealtimeASR {
         DashScopeRealtimeASR(
             config: config, corpusText: "",
             onLog: { [self] message in lock.withLock { logs.append(message) } },
             webSocketFactory: { [self] _ in next() },
-            handshakeFallbackDelayMs: handshake, updateConfirmTimeoutMs: confirm, reconnectBaseDelayMs: reconnect
+            handshakeFallbackDelayMs: handshake, updateConfirmTimeoutMs: confirm, reconnectBaseDelayMs: reconnect,
+            connectTimeoutMs: connect, sendStallTimeoutMs: stall, readyTimeoutSeconds: ready,
+            onDiagnostics: { latency?.observeASR($0) }
         )
     }
 }
@@ -199,7 +205,7 @@ extension TestRunner {
                     let result = try await pipe.finishAndPolish(skipPolish: true)
                     try expect(hasPartial && result?.entry.asrWarning != nil, "malformed ASR accepted as normal")
                 } catch {
-                    try expect(!hasPartial && error.localizedDescription == "识别连接异常", "wrong protocol failure")
+                    try expect(!hasPartial && error.localizedDescription == "识别服务返回异常数据", "wrong protocol failure")
                 }
                 let asr = try await client.finish(waitTimeoutSeconds: 1)
                 try expect(asr.encounteredTransportError && asr.serverConfirmedFinish, "protocol fault erased by finish")
@@ -211,6 +217,239 @@ extension TestRunner {
                            "wrong persisted protocol outcome")
                 try expect(path.contains("/recordings/pending/") && (try AudioFormat.readPCM16(from: URL(fileURLWithPath: path))) == pcm,
                            "malformed message discarded the only WAV")
+            }
+        }
+
+        await runTest("asrTransportObserverOnlyReportsPeerAndAllowlistedCodes") {
+            let error = NSError(domain: NSURLErrorDomain, code: -1001, userInfo: [
+                NSLocalizedDescriptionKey: "private wss://invalid.example?token=hidden"
+            ])
+            try expect(classifyNetworkError(error) == "url_-1001", "unsafe URL error")
+            try expect(classifyNetworkError(error, httpStatus: 403) == "http_403", "lost HTTP rejection")
+            try expect(classifyNetworkError(NSError(domain: NSPOSIXErrorDomain, code: 61)) == "posix_61", "POSIX")
+            try expect(classifyNetworkError(NSError(domain: "secret", code: 42)) == "other", "domain leaked")
+            let session = URLSession(configuration: .ephemeral)
+            defer { session.invalidateAndCancel() }
+            // Never resume this task; drive delegate callbacks locally.
+            let socket = session.webSocketTask(with: URL(string: "wss://example.invalid")!)
+            let observer = WebSocketTaskObserver()
+            observer.urlSession(session, webSocketTask: socket, didOpenWithProtocol: "private")
+            observer.urlSession(session, webSocketTask: socket, didCloseWith: .policyViolation, reason: Data("hidden".utf8))
+            observer.urlSession(session, task: socket, didCompleteWithError: error)
+            let observed = observer.snapshot
+            try expect(observed.openedAt != nil && observed.peerCloseCode == 1008 &&
+                       observed.networkErrorCode == "url_-1001", "missing delegate observations")
+            observer.markLocalCancel()
+            observer.urlSession(session, task: socket, didCompleteWithError: URLError(.cancelled))
+            observer.urlSession(session, webSocketTask: socket, didCloseWith: .normalClosure, reason: nil)
+            try expect(observer.snapshot == observed, "local cancel overwrote peer failure")
+            let local = WebSocketTaskObserver()
+            local.markLocalCancel()
+            local.urlSession(session, task: socket, didCompleteWithError: URLError(.cancelled))
+            local.urlSession(session, webSocketTask: socket, didCloseWith: .goingAway, reason: nil)
+            try expect(local.snapshot == WebSocketTransportSnapshot(), "local cancel reported as a peer event")
+        }
+
+        await runTest("asrRecordingWatchdogRecoversShortBacklogBeforeStop") {
+            for stallUpdate in [true, false] {
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let first = TestSocket { _, _ in await gate.wait() }
+                let second = TestSocket(snapshot: WebSocketTransportSnapshot(openedAt: .now)) { socket, frame in
+                    if frame == .update { socket.emit("session.updated") }
+                    if frame == .finish {
+                        socket.emit("input_audio_buffer.speech_started")
+                        socket.inject(#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"恢复"}"#)
+                        socket.emit("session.finished")
+                    }
+                }
+                let plan = SocketPlan(first, second)
+                let client = plan.client(handshake: stallUpdate ? 0 : 10_000, connect: 70)
+                let pcm = (0..<(stallUpdate ? 30 : 29)).map { Data(repeating: UInt8($0), count: 3200) }
+                try await client.start()
+                second.emit("session.created")
+                for chunk in pcm { await client.sendAudioChunk(chunk) }
+                try await eventually("recording never reconnected") { second.frames.count == pcm.count + 1 }
+                try expect(first.cancelled && first.frames == (stallUpdate ? [.update] : []), "wrong stalled stage")
+                await gate.open()
+                let result = try await client.finish()
+                let d = result.diagnostics
+                try expect(second.frames == [.update] + pcm.map(SentFrame.audio) + [.padding, .finish], "backlog reordered")
+                try expect(d.sentAudioBytes == (stallUpdate ? 96_000 : 92_800) && d.pendingAudioBytes == 0 &&
+                           result.droppedAudioBytes == 0 && !d.reconnectedAfterAudio, "wrong PCM accounting")
+                try expect(d.reconnects == 1 && d.attempts == 2 && d.netError == "connect_timeout" &&
+                           d.openMs != nil && d.readyMs != nil && d.readyVia == .ack && d.receivedCreated &&
+                           d.receivedUpdated && d.completedCount == 1 && d.speechStartedCount == 1, "missing diagnostics")
+                try expect(result.transcript == "恢复" && d.endReason == .confirmed && !result.encounteredTransportError,
+                           "complete pre-audio recovery left a transport warning")
+            }
+        }
+
+        await runTest("asrBacklogWithoutSpeechAndFinishDuringPaddingPreserveWAV") {
+            for early in [false, true] {
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let socket = TestSocket { socket, frame in
+                    if frame == .update { socket.emit("session.updated") }
+                    if early && frame == .padding {
+                        socket.emit("session.finished")
+                        await gate.wait()
+                    }
+                    if frame == .finish { socket.emit("session.finished") }
+                }
+                let first = TestSocket { _, _ in throw URLError(.cannotConnectToHost) }
+                let client = SocketPlan(first, socket).client()
+                let dir = root.appendingPathComponent(UUID().uuidString)
+                let store = HistoryStore(fileURL: dir.appendingPathComponent("entries.jsonl"),
+                                         recordingsDir: dir.appendingPathComponent("recordings"), keepRecordings: 0)
+                let pipeline = RecordingPipeline(config: EchoConfig(), historyStore: store,
+                    asrFactory: { _, _, _, _ in client },
+                    polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
+                let pcm = Data(repeating: 8, count: 96_000)
+                let timing = RecordingLatency()
+                try await pipeline.start(activeApp: nil)
+                await pipeline.appendAudio(pcm)
+                do {
+                    _ = try await pipeline.finishAndPolish(captureInterrupted: false, latency: timing)
+                    throw TestFailure(description: "uncertain silence accepted")
+                } catch PipelineFailure.asrFailed(let reason) {
+                    try expect(reason == (early ? "识别服务提前结束会话" : "识别连接异常"), "wrong failure")
+                }
+                let d = await client.currentDiagnostics
+                try expect(d.reconnects == 1 && d.sentAudioBytes == pcm.count && d.speechStartedCount == 0 &&
+                           d.endReason == (early ? .unexpectedFinish : .confirmed) && !d.reconnectedAfterAudio,
+                           "empty replay misclassified")
+                if early {
+                    try expect(d.phase == .paddingSend && d.finishTx == .padding && socket.frames.last == .padding,
+                               "finish was sent after premature acknowledgement")
+                }
+                guard let entry = store.recent().first, let path = entry.audioPath else {
+                    throw TestFailure(description: "missing draft")
+                }
+                try expect(entry.status == .asrFailed && path.contains("/pending/") &&
+                           (try AudioFormat.readPCM16(from: URL(fileURLWithPath: path))) == pcm, "lost backlog WAV")
+                try expect(timing.finish(.failed)?.line.contains("reconnect=1 | chunks=0 | asr_end=\(d.endReason.rawValue)") == true,
+                           "terminal reason or reconnect count lost at pipeline boundary")
+            }
+        }
+
+        await runTest("asrSendWatchdogRetainsHeadAndOnlyRunsDuringPCM") {
+            let gate = TestGate()
+            defer { Task { await gate.open() } }
+            let first = TestSocket { socket, frame in
+                if frame == .update { socket.emit("session.updated") }
+                if frame == .audio(Data([2])) { await gate.wait() }
+            }
+            let second = TestSocket()
+            let plan = SocketPlan(first, second)
+            let client = plan.client(stall: 40)
+            try await client.start()
+            for byte: UInt8 in [1, 2, 3] { await client.sendAudioChunk(Data([byte])) }
+            try await eventually("stall did not trigger reconnect") { second.frames.count == 3 }
+            await gate.open()
+            try await Task.sleep(for: .milliseconds(70))
+            let result = try await client.finish()
+            try expect(first.cancelled && second.frames == [.update, .audio(Data([2])), .audio(Data([3])), .padding, .finish],
+                       "stalled head or suffix lost")
+            let d = result.diagnostics
+            try expect(plan.opened == 2 && d.netError == "send_timeout" && d.sentAudioBytes == 3 &&
+                       d.reconnectedAfterAudio && result.encounteredTransportError && result.serverConfirmedFinish,
+                       "idle timer fired, late send counted, or split-stream warning lost")
+        }
+
+        await runTest("asrReadyDeadlineSurvivesStopReconnects") {
+            // Neither a handshake failure nor a brief ready interval can restart this clock.
+            for budget in [2.0, 4.0] {
+                let first = TestSocket { _, frame in
+                    if case .audio = frame { throw URLError(.networkConnectionLost) }
+                }
+                let next = TestSocket { _, _ in }
+                let plan = SocketPlan(first, next)
+                let client = plan.client(reconnect: 20, ready: budget)
+                try await client.start()
+                await client.sendAudioChunk(Data([1, 2]))
+                let pending = Task { try await client.finish(waitTimeoutSeconds: 8) }
+                try await eventually("stop not active") { plan.events("ASR finish requested") == 1 }
+                try await Task.sleep(for: .seconds(budget * 0.65))
+                if budget == 4 { first.emit("session.updated") } else { first.disconnect() }
+                let result = try await pending.value
+                let d = result.diagnostics
+                try expect(d.attempts == 2 && d.endReason == .readyTimeout && d.phase == .awaitUpdated &&
+                           (d.readyVia == .ack) == (budget == 4),
+                           "retry did not share the ready deadline")
+                try expect(result.finishLatencyMs >= Int(budget * 950) && result.finishLatencyMs < Int(budget * 1500),
+                           "ready budget reset or ignored")
+            }
+            for stopFirst in [true, false] {
+                let first = TestSocket { _, _ in }
+                let plan = SocketPlan(first)
+                let client = plan.client(reconnect: 1000, ready: 0.3)
+                try await client.start()
+                if !stopFirst {
+                    first.disconnect()
+                    try await eventually("retry not scheduled") { plan.events("ws dropped") == 1 }
+                }
+                let pending = Task { try await client.finish(waitTimeoutSeconds: 2) }
+                if stopFirst {
+                    try await eventually("stop not active") { plan.events("ASR finish requested") == 1 }
+                    first.disconnect()
+                }
+                let result = try await pending.value
+                try expect(result.reconnectCount == 0 && result.diagnostics.endReason == .readyTimeout &&
+                           result.finishLatencyMs < 200 && plan.opened == 1, "out-of-budget retry counted or awaited")
+            }
+        }
+
+        await runTest("asrFatalHandshakeStatusDoesNotRetry") {
+            for status in [400, 401, 403, 404] {
+                let socket = TestSocket(snapshot: WebSocketTransportSnapshot(peerCloseCode: 1008, httpStatus: status))
+                let plan = SocketPlan(socket)
+                let client = plan.client(handshake: 10_000)
+                try await client.start()
+                socket.disconnect()
+                try await eventually("fatal disconnect ignored") { socket.cancelled }
+                await client.sendAudioChunk(Data([1, 2]))
+                let result = try await client.finish()
+                let d = result.diagnostics
+                try expect(d.endReason == .transportError && d.httpStatus == status && d.peerCloseCode == 1008 &&
+                           d.netError == "http_\(status)" &&
+                           d.reconnects == 0 && plan.opened == 1 && result.encounteredTransportError &&
+                           d.pendingAudioBytes == 2, "fatal handshake retried or diagnostics lost")
+            }
+        }
+
+        await runTest("asrFailureAndCancellationKeepActualReconnects") {
+            for cancel in [true, false] {
+                let first = TestSocket()
+                let second = TestSocket { _, _ in }
+                let timing = RecordingLatency()
+                let plan = SocketPlan(first, second)
+                let client = plan.client(latency: timing)
+                try await client.start()
+                first.disconnect()
+                try await eventually("retry never sent update") { second.frames == [.update] }
+                let wait = Task { try await client.finish() }
+                try await eventually("missing waiter") { plan.events("ASR finish requested") == 1 }
+                if cancel {
+                    let live = timing.finish(.cancelled)
+                    try expect(live?.line.contains("reconnect=1 | chunks=0 | asr_end=cancelled") == true,
+                               "synchronous App cancellation lost retry count")
+                    wait.cancel()
+                } else {
+                    second.emit("conversation.item.input_audio_transcription.failed")
+                }
+                do {
+                    _ = try await wait.value
+                    throw TestFailure(description: "expected ASR failure")
+                } catch is CancellationError {
+                    try expect(cancel, "wrong cancellation")
+                } catch ASRError.serverError {
+                    try expect(!cancel, "wrong failure")
+                }
+                await client.cancel()
+                let d = await client.currentDiagnostics
+                try expect(d.reconnects == 1 && d.attempts == 2 && d.netError == "url_-1005" &&
+                           d.endReason == (cancel ? .cancelled : .serverError), "cleanup erased terminal diagnostics")
             }
         }
 
@@ -267,9 +506,12 @@ extension TestRunner {
                     socket.emit("session.updated")
                 }
                 try await eventually("confirmation did not start drain") { socket.frames.count == 2 }
+                if !acknowledge { socket.emit("session.updated") }
                 let result = try await client.finish(waitTimeoutSeconds: 1)
                 try expect(result.serverConfirmedFinish && !result.encounteredTransportError, "confirmation failed")
                 try expect(socket.frames[1] == .audio(Data([2])), "buffered audio missing")
+                try expect(result.diagnostics.readyVia == (acknowledge ? .ack : .fallback) &&
+                           result.diagnostics.receivedUpdated, "late update changed the first ready source")
             }
         }
 
@@ -400,11 +642,20 @@ extension TestRunner {
             early.emit("session.finished")
             try await eventually("early terminal ignored") { early.cancelled }
             let done = try await second.finish(waitTimeoutSeconds: 0)
-            try expect(done.serverConfirmedFinish && early.frames.isEmpty, "already-finished session sent frames")
+            try expect(!done.serverConfirmedFinish && early.frames.isEmpty && done.diagnostics.unexpectedEarlyFinish &&
+                       done.diagnostics.endReason == .unexpectedFinish && done.diagnostics.phase == .connecting,
+                       "unsolicited session.finished certified silence")
+            try expect(result.diagnostics.finishTx == .sending && result.diagnostics.finishAckMs == nil &&
+                       result.diagnostics.endReason == .confirmed, "legal acknowledgement racing send rejected")
         }
 
         await runTest("asrStopDeadlineIncludesHandshakeDrainAndTail") {
-            for stall in ["handshake", "audio", "padding", "finish", "terminal"] {
+            let stalls: [(String, ASRConnectionPhase, ASRTerminationReason)] = [
+                ("handshake", .awaitUpdated, .readyTimeout), ("audio", .ready, .drainTimeout),
+                ("padding", .paddingSend, .paddingSendTimeout), ("finish", .finishSend, .finishSendTimeout),
+                ("terminal", .awaitFinished, .finishAckTimeout)
+            ]
+            for (stall, phase, reason) in stalls {
                 let gate = TestGate()
                 defer { Task { await gate.open() } }
                 let socket = TestSocket { socket, frame in
@@ -421,7 +672,9 @@ extension TestRunner {
                     try await eventually("no audio before deadline") { socket.frames.count >= 2 }
                 }
                 let result = try await client.finish(waitTimeoutSeconds: 0.04)
-                try expect(!result.serverConfirmedFinish && result.encounteredTransportError, "unreported timeout")
+                try expect(!result.serverConfirmedFinish && !result.encounteredTransportError &&
+                           result.diagnostics.endReason == reason && result.diagnostics.phase == phase &&
+                           result.reconnectCount == 0, "misclassified timeout: \(stall)")
                 try expect(result.droppedAudioBytes == (["handshake", "audio"].contains(stall) ? 2 : 0),
                            "wrong pending count on timeout")
                 try expect(socket.cancelled && result.finishLatencyMs < 1000, "stop did not respect deadline")
@@ -439,6 +692,7 @@ extension TestRunner {
                 let result = try await client.finish(waitTimeoutSeconds: 1)
                 try expect(result.encounteredTransportError && !result.serverConfirmedFinish, "tail error ignored")
                 try expect(result.droppedAudioBytes == 0 && socket.frames.last == failed, "padding counted as input")
+                try expect(result.diagnostics.finishTx == .failed && result.reconnectCount == 0, "retried tail failure")
             }
             for partial in [false, true] {
                 let socket = TestSocket()
@@ -531,6 +785,8 @@ extension TestRunner {
             second.emit("session.finished")
             let result = try await fresh.value
             try expect(result.serverConfirmedFinish && !result.encounteredTransportError, "new waiter was lost")
+            try expect(result.diagnostics.finishAckMs != nil && result.diagnostics.phase == .awaitFinished &&
+                       result.diagnostics.finishTx == .sent, "missing finish ack timing")
         }
 
         await runTest("asrConfigurationAndErrorDescriptions") {

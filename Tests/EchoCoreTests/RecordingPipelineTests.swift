@@ -24,6 +24,20 @@ private struct TestASR: RealtimeASRSession {
     var reconnects = 0
     var dropped = 0
     var transportError = false
+    var end: ASRTerminationReason = .confirmed
+    var afterAudio = false
+    var currentDiagnostics: ASRDiagnostics {
+        var d = ASRDiagnostics()
+        d.endReason = end
+        d.reconnects = reconnects
+        d.attempts = reconnects + 1
+        d.droppedQueueBytes = dropped
+        d.protocolError = end == .protocolError
+        d.unexpectedEarlyFinish = end == .unexpectedFinish
+        d.reconnectedAfterAudio = afterAudio
+        d.receivedFinished = confirmed || d.unexpectedEarlyFinish
+        return d
+    }
     var started: Flag?
     var send: @Sendable (Data) async -> Void = { _ in }
     var onFinish: @Sendable () async throws -> Void = {}
@@ -34,10 +48,12 @@ private struct TestASR: RealtimeASRSession {
     func sendAudioChunk(_ pcmChunk: Data) async { await send(pcmChunk) }
     func cancel() async { await onCancel() }
     func finish(waitTimeoutSeconds: Double) async throws -> ASRResult {
+        try expect(waitTimeoutSeconds == 8, "pipeline used an obsolete stop budget")
         try await onFinish()
         return ASRResult(
             transcript: text, segmentCount: 1, reconnectCount: reconnects, finishLatencyMs: 1,
-            serverConfirmedFinish: confirmed, droppedAudioBytes: dropped, encounteredTransportError: transportError
+            serverConfirmedFinish: confirmed, droppedAudioBytes: dropped, encounteredTransportError: transportError,
+            diagnostics: currentDiagnostics
         )
     }
 }
@@ -511,7 +527,7 @@ extension TestRunner {
             try await f.record(pipe)
             let result = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
             let line = latency.finish(.ok)?.line
-            try expect(result?.chunkCount == 3 && line?.hasSuffix("asr=1ms | llm=790ms | reconnect=2 | chunks=3") == true,
+            try expect(result?.chunkCount == 3 && line?.contains("asr=1ms | llm=790ms | reconnect=2 | chunks=3 | asr_end=confirmed") == true,
                        "lost reconnects or actual chunk count")
             try expect(!FileManager.default.fileExists(atPath: EchoPaths.latencyLogURL.path),
                        "pipeline wrote an App-only log")
@@ -1078,7 +1094,7 @@ extension TestRunner {
                     try expect((error as? URLError)?.code == .timedOut, "wrong polish error")
                 }
                 let line = latency.finish(fallback ? .fallback : .failed)?.line
-                try expect(line?.hasSuffix("chunks=2") == true && line?.contains("llm=-") == false,
+                try expect(line?.contains("chunks=2 | asr_end=confirmed") == true && line?.contains("llm=-") == false,
                            "failed LLM attempt not timed")
                 let saved = try f.diskEntry()
                 try expect(saved.status == .polishFailed && saved.errorMessage != nil, "polish failure not saved")
@@ -1086,13 +1102,69 @@ extension TestRunner {
             }
         }
 
+        await runTest("pipelineReconnectAndEarlyFinishRetention") {
+            for (text, afterAudio, early) in [("完整", false, false), ("", false, false),
+                                               ("分段", true, false), ("", false, true), ("提前", false, true)] {
+                let f = try RecordingFixture(root, keep: 1)
+                let pipe = f.pipeline(asr: TestASR(text: text, confirmed: !early, reconnects: early ? 0 : 1,
+                                                  end: early ? .unexpectedFinish : .confirmed, afterAudio: afterAudio))
+                try await f.record(pipe)
+                if text.isEmpty {
+                    let error = try await expectedFailure { try await pipe.finishAndPolish() }
+                    try expect(error.localizedDescription == (early ? "识别服务提前结束会话" : "识别连接异常"),
+                               "unsafe silence accepted or wrong reason")
+                } else {
+                    _ = try await pipe.finishAndPolish()
+                }
+                let saved = try f.diskEntry()
+                try expect(saved.status == (text.isEmpty ? .asrFailed : .completed), "wrong draft status")
+                if !text.isEmpty && !afterAudio && !early {
+                    try expect(saved.asrWarning == nil && saved.audioPath == f.recordings.appendingPathComponent(saved.id + ".wav").path,
+                               "complete pre-audio recovery left a draft")
+                } else if !text.isEmpty {
+                    let reason = early ? "识别服务提前结束会话" : "识别连接异常"
+                    try expect(saved.asrWarning == reason + "，转写可能不完整，已保留录音", "lost incomplete warning")
+                }
+                try f.verifyAudio(saved)
+            }
+        }
+
+        await runTest("pipelineClassifiesTimeoutAndProtocolWarnings") {
+            let cases: [(ASRTerminationReason, Int, String, String)] = [
+                (.readyTimeout, 96_000, "识别连接超时，未能发送 96000 字节音频", "识别连接超时，未发送 96000 字节音频"),
+                (.drainTimeout, 32, "识别时丢失 32 字节音频", "丢失 32 字节音频"),
+                (.drainTimeout, 0, "识别收尾发送超时", "识别收尾发送超时"),
+                (.paddingSendTimeout, 0, "识别收尾发送超时", "识别收尾发送超时"),
+                (.finishSendTimeout, 0, "识别收尾发送超时", "识别收尾发送超时"),
+                (.finishAckTimeout, 0, "服务端未及时确认识别结束", "服务端未及时确认结束"),
+                (.protocolError, 0, "识别服务返回异常数据", "识别服务返回异常数据")
+            ]
+            for (end, dropped, failure, prefix) in cases {
+                for text in ["", "已识别"] {
+                    let f = try RecordingFixture(root)
+                    let pipe = f.pipeline(asr: TestASR(text: text, confirmed: end == .protocolError,
+                                                      dropped: dropped, end: end))
+                    try await f.record(pipe)
+                    if text.isEmpty {
+                        let error = try await expectedFailure { try await pipe.finishAndPolish() }
+                        try expect(error.localizedDescription == failure, "wrong ASR failure: \(end)")
+                    } else {
+                        let result = try await pipe.finishAndPolish()
+                        try expect(result?.entry.asrWarning == prefix + "，转写可能不完整，已保留录音",
+                                   "wrong ASR warning: \(end)")
+                    }
+                    try f.verifyAudio(f.diskEntry())
+                }
+            }
+        }
+
         await runTest("pipelineOnlyDeletesConfirmedSilence") {
             let f = try RecordingFixture(root)
-            let pipe = f.pipeline(asr: TestASR(text: "  \n", reconnects: 1))
+            let pipe = f.pipeline(asr: TestASR(text: "  \n"))
             let latency = RecordingLatency()
             try await f.record(pipe)
             let result = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
-            try expect(latency.finish(.noSpeech)?.line.hasSuffix("asr=1ms | llm=- | reconnect=1 | chunks=0") == true,
+            try expect(latency.finish(.noSpeech)?.line.contains("asr=1ms | llm=- | reconnect=0 | chunks=0 | asr_end=confirmed") == true,
                        "silence lost ASR measurements")
             try expect(result == nil && f.store.recent().isEmpty, "silence produced a history record")
             try expect(try f.wavs().isEmpty, "confirmed silence was retained")
@@ -1197,7 +1269,7 @@ extension TestRunner {
                 let senderCancelled = Flag()
                 let finishCalled = Flag()
                 let asr = TestASR(
-                    text: "",
+                    text: "", reconnects: 2, end: .cancelled,
                     send: { _ in
                         guard duringSend else { return }
                         await entered.signal()
@@ -1218,8 +1290,9 @@ extension TestRunner {
                 )
                 let pipe = f.pipeline(asr: asr)
                 try await f.record(pipe)
+                let latency = RecordingLatency()
                 let task = Task {
-                    try await pipe.finishAndPolish { stage in
+                    try await pipe.finishAndPolish(captureInterrupted: false, latency: latency) { stage in
                         if case .finalizingASR = stage { Task { await finalizing.signal() } }
                     }
                 }
@@ -1228,6 +1301,8 @@ extension TestRunner {
                 task.cancel()
                 let error = try await expectedFailure { try await task.value }
                 try expect(error is CancellationError && cancelled.isSet, "ASR cancellation did not propagate")
+                try expect(latency.finish(.cancelled)?.line.contains("reconnect=2 | chunks=0 | asr_end=cancelled") == true,
+                           "ASR cancellation lost diagnostics")
                 try expect(finishCalled.isSet == !duringSend, "finish ran after sender cancellation")
                 try expect(!duringSend || senderCancelled.isSet, "sender task was not cancelled")
                 try expect(f.store.recent().isEmpty && !FileManager.default.fileExists(atPath: f.file.path),
@@ -1241,9 +1316,15 @@ extension TestRunner {
         await runTest("pipelinePreservesASRServerFailureReason") {
             let f = try RecordingFixture(root)
             let failure = ASRError.serverError(code: "QuotaExceeded", message: "测试配额不足")
-            let pipe = f.pipeline(asr: TestASR(onFinish: { throw failure }))
+            let latency = RecordingLatency()
+            let pipe = f.pipeline(asr: TestASR(reconnects: 3, end: .serverError, onFinish: { throw failure }))
             try await f.record(pipe)
-            let error = try await expectedFailure { try await pipe.finishAndPolish() }
+            let error = try await expectedFailure {
+                try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
+            }
+            let line = latency.finish(.failed)!.line
+            try expect(line.contains("reconnect=3 | chunks=0 | asr_end=server_error") &&
+                       !line.contains("QuotaExceeded") && !line.contains("配额"), "lost retry count or leaked error")
             let saved = try f.diskEntry()
             try expect(saved.status == .asrFailed && saved.errorMessage == failure.localizedDescription,
                        "lost ASR server error in history")
@@ -1343,8 +1424,10 @@ extension TestRunner {
             guard let wav = try f.wavs().first else { throw TestFailure(description: "missing in-flight WAV") }
             try expect(try AudioFormat.readPCM16AllowingUnfinalizedHeader(from: wav) == pcm, "network blocked disk")
             await release.signal()
-            let result = try await pipe.finishAndPolish(skipPolish: true)
+            let latency = RecordingLatency()
+            let result = try await pipe.finishAndPolish(skipPolish: true, captureInterrupted: false, latency: latency)
             try expect(result?.entry.asrWarning != nil, "feed overflow went unreported")
+            try expect(latency.finish(.ok)?.line.contains(" | drop=10 | ") == true, "feed loss absent from log")
             try expect(try AudioFormat.readPCM16(from: wav) == pcm, "local WAV lost queued bytes")
         }
 
@@ -1423,7 +1506,7 @@ extension TestRunner {
             let latency = RecordingLatency()
             let completion = try await pipe.finishAndPolish(captureInterrupted: false, latency: latency)
             try expect(completion?.chunkCount == 0 &&
-                       latency.finish(.ok)?.line.hasSuffix("llm=- | reconnect=0 | chunks=0") == true,
+                       latency.finish(.ok)?.line.contains("llm=- | reconnect=0 | chunks=0 | asr_end=confirmed") == true,
                        "automatic short-text skip counted as LLM work")
             let skipped = try f.diskEntry()
             try expect(skipped.status == .completed && skipped.polishedText == nil && skipped.preferredText == "离线",

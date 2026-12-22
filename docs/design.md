@@ -76,8 +76,10 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 ### 录音耗时日志
 
 - 仅 App 录音会话持有一次性计时快照，终态按本地时间写入 `~/.config/echo/latency.log`（跟随 `ECHO_CONFIG_DIR`）。历史操作和 CLI 回放（含 `--save-history`）不写日志；`history` 只展示历史已有的两项耗时。
-- `dur` 优先取 WAV 秒数。`total` 用 `ContinuousClock` 从首次停录请求计到复制或发送粘贴键返回，或失败、取消、无语音终态，不含剪贴板延迟恢复。`asr` 为识别收尾，`llm` 为整理或翻译，单位均为毫秒，未执行显示 `-`。总耗时减去两段耗时可粗看排空、落盘和剪贴板等开销。`reconnect` 取 ASR 重连调度次数（未知为 0），`chunks` 为 LLM 分段数（跳过为 0）。
-- 每行仅含时间、固定状态（`ok`、`fallback`、`failed`、`cancelled`、`no_speech`）和数值字段，不含正文、应用名、窗口标题、错误、URL 或凭据。后台串行写入，目录 `0700`、文件 `0600`，只留最近 1000 行，失败静默忽略。日志不参与历史提交。
+- `dur` 优先取 WAV 秒数。`total` 用 `ContinuousClock` 从首次停录请求计到复制或发送粘贴键返回，或失败、取消、无语音终态，不含剪贴板延迟恢复。`asr` 为识别收尾，`llm` 为整理或翻译，单位均为毫秒，未执行显示 `-`。总耗时减去两段耗时可粗看排空、落盘和剪贴板等开销。`reconnect` 取实际重新打开连接的次数（不计首次和未执行的退避），`chunks` 为 LLM 分段数（跳过为 0）。
+- 基础字段和状态（`ok`、`fallback`、`failed`、`cancelled`、`no_speech`）不变。ASR 有快照时追加 `asr_end`（终止原因）、`phase`（终止前的活动阶段）、`att`（打开次数）、`open`（当前尝试从 resume 到 didOpen）、`ready`（启动到首次就绪，标记 ack 或 fb）、`tx/pend/drop`（已发、未发、两层缓冲溢出字节数，不计尾静音）、`fin`（发送状态/是否收到结束事件）、`ack`（结束请求发完到收到确认）、`ws`（对端关闭码）、`net`（白名单短码）。耗时为毫秒，缺失为 `-`。发送成功只指客户端 send 返回，不代表服务端已识别。
+- 每个 WebSocket 任务在 resume 前挂独立 delegate，仅用锁保存打开时间、对端关闭码、握手 HTTP 状态和网络短码，不持有 actor 或任务。主动关连接前标记本地取消，不将取消回调当作对端故障。`net` 限于 `url_<整数>`、`posix_<整数>`、`http_<整数>`、`other`、`connect_timeout` 和 `send_timeout`。不记录正文、应用名、窗口标题、错误描述、关闭原因、URL、请求头或凭据。
+- ASR 成功从结果取诊断，抛错或取消从 actor 取终态快照；App 另在同一计时器保存实时数值，确保主线程先取消时无需等待网络即可封存一次日志。后台串行写入，目录 `0700`、文件 `0600`；仅读末尾 1 MiB，从中间读取时先丢弃首行残片，最近 999 个完整旧行加新行最多 1000 行。写入失败不影响历史提交。
 
 ### CLI 与评测隔离
 
@@ -92,19 +94,22 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 ## 2. 长录音（10~20 分钟连续口述）容错设计
 
 1. 服务端自动切句（`server_vad`）：百炼 Realtime 的 Manual 模式建议单段不超过 60 秒。Echo 启用 `turn_detection: { type: "server_vad", threshold: 0.2, silence_duration_ms: 800 }`，按自然停顿不断产出 `conversation.item.input_audio_transcription.completed` 句段，`TranscriptAccumulator` 持续累加，结束后自动拼合。
-2. 断线自动重连与 10 秒缓冲：断线时先将当前未落定的 `partialText + stash` 保存为句段，采用有上限的线性退避（默认 `min(3000, 300 × 重连次数)` 毫秒）。所有 PCM 统一进入 ASR 出站队列，最多缓存 10 秒（320 KB），溢出时淘汰最旧分片并统计丢失字节数。发送成功且连接代际未变时才移除队首，发送失败后重试队首和未发送后缀。
+2. 断线自动重连与 10 秒缓冲：断线时先将当前未落定的 `partialText + stash` 保存为句段，采用有上限的线性退避（默认 `min(3000, 200 × 重连次数)` 毫秒）。所有 PCM 统一进入 ASR 出站队列，最多缓存 10 秒（320 KB），溢出时淘汰最旧分片并统计丢失字节数。发送成功且连接代际未变时才移除队首，发送失败后重试队首和未发送后缀。
 3. 原文先落盘再处理：按结束键收到 ASR 原文后立刻落盘 `entries.jsonl`（状态 `raw_saved`），原子写入并校验 `0600` 成功后才通知 `rawSaved` 并开始整理或翻译。LLM 阶段使用 SSE 流式接收、120 秒请求超时，并在去除首尾空白后的原文字数达到 `llm.chunkPolishThresholdChars`（默认 1800 字）时按自然句边界自动拆分为均衡片段并发处理（`chunkTargetChars` 默认 850、`maxConcurrentChunks` 默认 3，`TranscriptChunker` 避开续句词与半句收尾处切分，每段携带前段末尾只读 `<context>` 保持语义衔接），尽量兼顾长稿衔接与等待时间；整理期间胶囊实时透出阶段进度与字数，取消处理不丢已保存的原文；仅中文整理失败时可按配置回退输出 ASR 原文，并在菜单栏历史中保留「复制原文」「重新润色并复制」「显示录音文件」入口。
 
 ### 实时连接与收尾
 
-- 生产连接复用不持久化 Cookie 和缓存的 `ephemeral` 会话。连接按 `connecting → configuring → ready` 推进，每次开关连接都使旧代际失效。`session.created` 与 250 ms 兜底共用一次配置发送；发送成功并收到 `session.updated` 后开始排空，兼容节点漏发确认时等待 500 ms 后继续。
-- 停录后不再接收新分片。等就绪（含重连退避，最多 2 秒）、排空、发送 320 ms 尾静音、发送 `session.finish` 和等 `session.finished` 共用一个单调时钟截止时间（默认 6 秒）。终态先到也会记录；取消或超时关闭连接，所有等待者只恢复一次。
+- 生产连接复用不持久化 Cookie 和缓存的 `ephemeral` 会话。`connecting → update_send → await_updated → ready`：`session.created` 与 250 ms 兜底共用一次配置发送；必须等发送成功，收到 `session.updated` 即就绪，缺少确认则 500 ms 后继续。迟到确认只更新观测，不改首次就绪来源。
+- 每次打开连接用 2.5 秒监控建连和配置发送，发完即撤销。仅在普通 PCM 帧发送期间启动 3 秒计时，逐帧重置，无待发音频时不计时。卡住或断线时失效旧代际，关闭旧连接，按退避重试。握手 HTTP 400/401/403/404、服务端 `error` 或转写 `failed`、取消不重连。
+- 停录后不再接收新分片。首次需要等待就绪时，截止点取当前时间加 4 秒与停录总截止点的较早者，包含退避，后续重连不刷新。剩余时间不够退避则直接结束。就绪后排空队列、发送 320 ms 尾静音（`padding_send`）、发送 `session.finish`（`finish_send`）并等待 `session.finished`（`await_finished`）；从尾静音起不重连。全过程共用 8 秒单调时钟上限。
+- 回调先核对连接代际和终态，再检查时限，避免迟到回调延长预算或增加重连。超时按阶段记为 `ready_timeout`、`drain_timeout`、`padding_send_timeout`、`finish_send_timeout` 或 `finish_ack_timeout`，超时本身不标传输异常。仅在已开始发送结束请求时接受确认；确认早于发送返回可以有效，此时无确认耗时。更早的结束事件记为 `unexpected_finish`，立即终止，不能证明静音。每个等待者只恢复一次。
 
 ### 录音与历史的失败处理
 
 - `WAVWriter` 以 `0600` 独占创建文件，逐片写入，仅计入写入成功的字节。停录时同步回写头部、刷盘并关闭，报告最早的写入或关闭错误。历史用可选的 `audioWarning` 单独保留此错误，重试润色不会清除；旧版 `raw_saved` 中不同于识别告警的错误按录音告警保护。常规读取拒绝截断、奇数字节 PCM 及未回写的占位头；仅显式调用 `readPCM16AllowingUnfinalizedHeader(from:)` 才会从 Echo 的零长度占位头后恢复完整样本。
 - 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
-- 无法解析、缺少事件类型或关键转写字段错误的报文记为协议异常，保留已有临时文本，未知扩展事件忽略。空白 `completed` 将已有 partial 和 stash 收入句段。仅在采集正常、收到 `session.finished`、无协议或传输错误、无丢片、WAV 正常关闭且转写为空时，按无语音删除 WAV。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
+- 无法解析、缺少事件类型或关键转写字段错误的报文记为协议异常，保留已有临时文本，未知扩展事件忽略。空白 `completed` 将已有 partial 和 stash 收入句段。统计 `input_audio_buffer.speech_started` 和有效 `completed` 事件，不改变分句。
+- 仅采集正常、合法确认结束、无协议或未恢复的传输故障、无丢片且 WAV 正常关闭的空转写可按静音删除。首次成功发出 PCM 前重连且完整补发，有原文可正常完成；若转写为空且没有语音开始事件，仍按不完整保留录音。发出过 PCM 后重连始终有告警。未发队列与两层缓冲溢出合计为未送达字节数。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
 - App 只持有一个 `HistoryStore`。`transactionLock` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
 - `snapshotLock` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
 - 所有新 WAV 先写入 `recordings/pending/`（`0700`）。在途、异常退出、未写入历史、`raw_saved` / `asr_failed` / `polish_failed` 或存在 `asrWarning` / `audioWarning` 的录音留在此处，即使历史条目被挤出也不清理。仅 `completed` 且无告警时，以不覆盖已有文件的原子重命名将 WAV 移到顶层，更新路径后提交历史。若更新后不再是无告警的完成记录（例如短句透传后手动重试失败），在同一写事务中把仍存在的顶层 WAV 移回 `pending/` 并更新 `audioPath`。两个方向都使用 `renamex_np` 和 `RENAME_EXCL`，目标冲突则中止提交。历史落盘失败时回滚移动；若中途退出或回滚失败，下次写入先按 `pending/.promoting` 和磁盘历史恢复：仅当无告警的完成记录仍指向顶层时恢复到顶层，否则保护在 `pending/`。只对顶层普通 WAV 执行配额（默认 1000 条）。

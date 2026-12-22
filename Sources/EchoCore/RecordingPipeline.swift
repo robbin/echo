@@ -55,6 +55,7 @@ package enum PipelineFailure: LocalizedError {
 
 package protocol RealtimeASRSession: Sendable {
     var currentLiveCharCount: Int { get async }
+    var currentDiagnostics: ASRDiagnostics { get async }
     func start() async throws
     func sendAudioChunk(_ pcmChunk: Data) async
     func finish(waitTimeoutSeconds: Double) async throws -> ASRResult
@@ -132,7 +133,10 @@ public actor RecordingPipeline {
     private nonisolated let activeWAV = ActiveWAV()
     private var audioFeed: AsyncStream<Data>.Continuation?
     private var sender: Task<Void, Never>?
-    private var droppedBytes = 0
+    private let liveLatency: RecordingLatency?
+    private var droppedBytes = 0 {
+        didSet { liveLatency?.observeFeedDrop(droppedBytes) }
+    }
     private var currentVocab: Vocab = Vocab()
     private var currentActiveApp: String?
     private var currentEntryID: String = ""
@@ -144,10 +148,19 @@ public actor RecordingPipeline {
         onLiveText: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
+        self.init(config: config, historyStore: historyStore, liveLatency: nil, onLiveText: onLiveText, onLog: onLog)
+    }
+
+    package init(
+        config: EchoConfig, historyStore: HistoryStore, liveLatency: RecordingLatency?,
+        onLiveText: (@Sendable (String) -> Void)? = nil, onLog: (@Sendable (String) -> Void)? = nil
+    ) {
         self.init(
-            config: config, historyStore: historyStore,
-            onLiveText: onLiveText, onLog: onLog,
-            asrFactory: { DashScopeRealtimeASR(config: $0, corpusText: $1, onUpdate: $2, onLog: $3) },
+            config: config, historyStore: historyStore, liveLatency: liveLatency, onLiveText: onLiveText, onLog: onLog,
+            asrFactory: {
+                DashScopeRealtimeASR(config: $0, corpusText: $1, onUpdate: $2, onLog: $3, webSocketFactory: nil,
+                                     onDiagnostics: { liveLatency?.observeASR($0) })
+            },
             polisherFactory: Self.defaultPolisherFactory
         )
     }
@@ -170,12 +183,14 @@ public actor RecordingPipeline {
         config: EchoConfig,
         historyStore: HistoryStore,
         recordingsDirectory: URL? = nil,
+        liveLatency: RecordingLatency? = nil,
         onLiveText: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         makeWriter: @escaping @Sendable (URL) throws -> WAVWriter = { try WAVWriter(url: $0) },
         asrFactory: @escaping ASRFactory,
         polisherFactory: @escaping PolisherFactory
     ) {
+        self.liveLatency = liveLatency
         self.recordingsDirectory = recordingsDirectory ?? historyStore.recordingsDir
         self.makeWriter = makeWriter
         self.asrFactory = asrFactory
@@ -323,7 +338,7 @@ public actor RecordingPipeline {
                 await pendingSender?.value
                 try Task.checkCancellation()
                 latency.startASR(duration: writer.durationSeconds)
-                return try await asr.finish(waitTimeoutSeconds: 6.0)
+                return try await asr.finish(waitTimeoutSeconds: 8.0)
             } onCancel: {
                 pendingSender?.cancel()
                 Task { await cleanup.cancel(asr) }
@@ -331,8 +346,9 @@ public actor RecordingPipeline {
             // An interrupted ASR may return empty text instead of throwing.
             try Task.checkCancellation()
         } catch {
-            latency.endASR()
             await cleanup.cancel(asr)
+            let diag = await asr.currentDiagnostics
+            latency.endASR(ms: nil, reconnects: diag.reconnects, diagnostics: diag.withFeedDropped(droppedBytes))
             if Task.isCancelled || error is CancellationError {
                 throw CancellationError()
             }
@@ -345,24 +361,24 @@ public actor RecordingPipeline {
             throw PipelineFailure.asrFailed(reason)
         }
 
-        latency.endASR(ms: result.finishLatencyMs, reconnects: result.reconnectCount)
+        let diag = result.diagnostics.withFeedDropped(droppedBytes)
+        latency.endASR(ms: result.finishLatencyMs, reconnects: result.reconnectCount, diagnostics: diag)
         let raw = result.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let lostBytes = result.droppedAudioBytes + droppedBytes
-        let incomplete = captureInterrupted || !result.serverConfirmedFinish || result.encounteredTransportError || lostBytes != 0
+        // Replaying the entire backlog can recover everything, but silence without even a
+        // speech event after a reconnect is not enough evidence to delete the only WAV.
+        let uncertainSilence = raw.isEmpty && diag.reconnects > 0 && diag.speechStartedCount == 0
+        let incomplete = captureInterrupted || !result.serverConfirmedFinish || diag.protocolError
+            || diag.unexpectedEarlyFinish || diag.reconnectedAfterAudio || result.encounteredTransportError
+            || uncertainSilence || lostBytes > 0
+        let reason = Self.asrReason(diag.endReason, captureInterrupted: captureInterrupted,
+                                    lostBytes: lostBytes, hasText: !raw.isEmpty)
         entry.rawText = raw
         entry.asrLatencyMs = result.finishLatencyMs
         guard !raw.isEmpty else {
             if !incomplete && closeFailure == nil {
                 try Self.discardSilentRecording(writer)
                 return nil
-            }
-            let reason: String
-            if captureInterrupted {
-                reason = "麦克风采集中断"
-            } else if lostBytes > 0 {
-                reason = "识别时丢失 \(lostBytes) 字节音频"
-            } else {
-                reason = result.encounteredTransportError ? "识别连接异常" : "服务端未确认识别结束"
             }
             entry.status = .asrFailed
             entry.errorMessage = entry.audioWarning ?? reason
@@ -371,10 +387,7 @@ public actor RecordingPipeline {
             throw PipelineFailure.asrFailed(reason)
         }
 
-        if captureInterrupted {
-            entry.asrWarning = "麦克风采集中断，已保留录音和识别原文"
-        } else if incomplete {
-            let reason = lostBytes > 0 ? "丢失 \(lostBytes) 字节音频" : "连接异常或结束未确认"
+        if incomplete {
             entry.asrWarning = "\(reason)，转写可能不完整，已保留录音"
         }
         entry.errorMessage = entry.audioWarning ?? entry.asrWarning
@@ -426,6 +439,24 @@ public actor RecordingPipeline {
             entry: entry, textToOutput: captureInterrupted ? "" : entry.preferredText, usedRawFallback: false,
             chunkCount: polished.skipped ? 0 : polished.chunkCount
         )
+    }
+
+    private static func asrReason(_ end: ASRTerminationReason, captureInterrupted: Bool,
+                                  lostBytes: Int, hasText: Bool) -> String {
+        if captureInterrupted { return "麦克风采集中断" }
+        if lostBytes > 0 {
+            if end == .readyTimeout {
+                return hasText ? "识别连接超时，未发送 \(lostBytes) 字节音频" : "识别连接超时，未能发送 \(lostBytes) 字节音频"
+            }
+            return hasText ? "丢失 \(lostBytes) 字节音频" : "识别时丢失 \(lostBytes) 字节音频"
+        }
+        switch end {
+        case .finishAckTimeout: return hasText ? "服务端未及时确认结束" : "服务端未及时确认识别结束"
+        case .paddingSendTimeout, .finishSendTimeout, .drainTimeout: return "识别收尾发送超时"
+        case .unexpectedFinish: return "识别服务提前结束会话"
+        case .protocolError: return "识别服务返回异常数据"
+        default: return "识别连接异常"
+        }
     }
 
     // Recheck after ASR result processing, immediately before the irreversible operation.

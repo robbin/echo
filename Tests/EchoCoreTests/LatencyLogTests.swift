@@ -43,6 +43,60 @@ extension TestRunner {
                        "in-flight ASR missing or old session interfered")
         }
 
+        await runTest("latencyDiagnosticsAreNumericOrClosedCodesOnly") {
+            var d = ASRDiagnostics()
+            d.endReason = .confirmed
+            d.phase = .awaitFinished
+            d.attempts = 2
+            d.reconnects = 1
+            d.openMs = 71
+            d.readyMs = 248
+            d.readyVia = .ack
+            d.sentAudioBytes = 96000
+            d.droppedQueueBytes = 20
+            d.finishTx = .sent
+            d.receivedFinished = true
+            d.finishAckMs = 44
+            d.peerCloseCode = 1000
+            d.netError = "url_-1005"
+            func line(_ snapshot: ASRDiagnostics) -> String {
+                let timing = RecordingLatency()
+                timing.endASR(ms: 300, reconnects: snapshot.reconnects, diagnostics: snapshot)
+                return timing.finish(.ok)!.line
+            }
+            let sample = line(d.withFeedDropped(12))
+            try expect(sample.hasSuffix(" | reconnect=1 | chunks=0 | asr_end=confirmed | phase=await_finished | att=2"
+                + " | open=71 | ready=248(ack) | tx=96000 | pend=0 | drop=32 | fin=sent/1 | ack=44 | ws=1000 | net=url_-1005")
+                && sample.utf8.count <= 260, "unexpected diagnostics fields or size")
+            d.readyVia = .fallback
+            d.netError = nil
+            d.httpStatus = 403
+            try expect(line(d).contains("ready=248(fb)") && line(d).hasSuffix("net=http_403"), "missing fallback/status")
+            for unsafe in ["url_123\nforged", "https://example.invalid?token=hidden", "posix_-1 | secret", "http_403/header"] {
+                d.netError = unsafe
+                try expect(d.netError == "other" && line(d).hasSuffix("net=other"), "arbitrary string reached log")
+            }
+            try expect(line(ASRDiagnostics()).hasSuffix("open=- | ready=- | tx=0 | pend=0 | drop=0 | fin=none/0 | ack=- | ws=- | net=-"),
+                       "missing metrics fabricated")
+        }
+
+        await runTest("latencyBoundedReadNeverKeepsTruncatedFirstLine") {
+            let file = root.appendingPathComponent("large-latency.log")
+            let timing = RecordingLatency()
+            timing.endASR(diagnostics: ASRDiagnostics())
+            let record = timing.finish(.failed)!
+            let line = record.line + "\n"
+            for prefix in [String(repeating: "x", count: 1_100_000), String(repeating: "界", count: 400_000)] {
+                try Data((prefix + "\n" + line).utf8).write(to: file)
+                record.append(to: file)
+                try expect(try String(contentsOf: file, encoding: .utf8) == line + line, "partial prefix survived tail read")
+            }
+            let retained = String(repeating: line, count: 1000)
+            try Data((line + retained).utf8).write(to: file)
+            record.append(to: file)
+            try expect(try String(contentsOf: file, encoding: .utf8) == retained, "extended log rotation broke")
+        }
+
         await runTest("latencyPrivateAppendAndRetention") {
             let fm = FileManager.default
             let dir = root.appendingPathComponent("latency-private")
