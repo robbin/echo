@@ -5,29 +5,32 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-22
+
 ### Added
 
 - Filter offline tests by name with `echo-tests --filter <pattern>` or `--filter=<pattern>`. Use `--list` to preview matches. Empty selections fail instead of reporting a passing run.
-- Added regression tests for device changes, private config replacement, menu updates, numeric bounds, unaligned PCM, response limits and non-cooperative timeouts.
+- Added regression tests for output device availability and mute recovery, private config replacement, menu updates, numeric bounds, unaligned PCM, response limits, broken HTTP error streams and non-cooperative timeouts.
 - Added architecture and README link checks, bilingual configuration and troubleshooting guides, contribution and security guidance, and separate checklists for hardware and live model verification.
 
 ### Changed
 
 - Enabled Swift 6 language mode for the core library, app, CLI and tests. Split app sessions and menus, ASR protocol and diagnostics, and LLM chunking, prompts and stream parsing into separate files.
 - Moved shared core state behind a single lock abstraction. Isolated UI and engine lifetimes on the main actor and kept audio meter writes nonblocking.
-- Reject out-of-range numeric settings when loading configuration. CI checks each shell script separately, including `sync-config.sh`.
+- Reject out-of-range numeric settings when loading configuration (including DashScope VAD bounds `-1.0...1.0` and `200...6000` ms). CI checks each shell script separately, including `sync-config.sh`.
 
 ### Fixed
 
-- Discard stale mute state when an output disappears, retry only channels Echo still needs to restore and handle changes of default device. Probe up to 64 output channels when master mute is unavailable.
+- Use tri-state device availability (`alive`/`offline`/`unknown`) so mute recovery clears only confirmed-offline devices, always sends `setMute(false)` for tracked channels without trusting potentially stale `isMuted` reads, retains failures for retry, and handles default device changes. Probe up to 64 output channels when master mute is unavailable.
 - Read PCM levels safely from odd-offset buffers. Stop orphaned overlay frame drivers.
 - Save menu changes before applying them. Toggling mute during a session preserves other settings until idle and does not overwrite malformed configuration.
 - Return from secure-field detection on timeout or cancellation without waiting for blocked Accessibility calls.
+- Preserve HTTP status codes even when non-200 error body streams break mid-read, while still propagating cancellation.
 
 ### Security
 
-- Verify private `0600` permissions before writing and atomically replacing configuration. Stage synced files privately and check JSON syntax before replacing local files.
-- Disable cookies and URL caching for LLM requests. Limit successful responses to 4 MiB and individual SSE lines to 1 MiB; cancel oversized streams. Preserve HTTP error status codes even for large error pages.
+- Verify private `0600` permissions before writing and atomically replacing configuration. Stage synced files privately with checksum comparison (`rsync -c`), strictly reject non-standard JSON constants (`NaN`/`Infinity`/`-Infinity`) before replacing local files, and apply `0600` atomically.
+- Disable cookies and URL caching for LLM requests. Limit successful responses to 4 MiB and individual SSE lines to 1 MiB; cancel oversized streams.
 
 ## [1.7.0] - 2026-12-22
 
@@ -130,7 +133,8 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 - Initial tagged macOS menu bar app with hotkey recording, realtime ASR, optional streaming polishing, personal vocabulary, local history and automatic paste.
 - Included local installation and one-way configuration sync scripts.
 
-[Unreleased]: https://github.com/robbin/echo/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/robbin/echo/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/robbin/echo/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/robbin/echo/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/robbin/echo/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/robbin/echo/compare/v1.6.0...v1.6.1
