@@ -15,7 +15,7 @@ Echo 是开源、极简的 macOS 原生菜单栏语音输入工具。
 
 | 文件 | 主责 |
 | --- | --- |
-| `README.md` | 面向新用户的上手安装、自签名、配置示例、CLI 联调与 CI 入口 |
+| `README.md` / `README.zh-CN.md` | 面向新用户的双语上手安装、自签名、配置示例、CLI 联调与 CI 入口 |
 | `docs/philosophy.md` | 产品设计哲学、移动端与桌面端工作环境区分、知识工作者核心场景与产品取舍 |
 | `docs/echo-vs-typeless.md` | 与 Electron 语音输入工具（Typeless）的架构、资源占用与适用场景对比 |
 | `docs/echo-vs-wechat-doubao.md` | 与微信输入法、豆包输入法的产品定位、隐私边界、可控性与适用场景对比 |
@@ -50,6 +50,7 @@ Echo 是开源、极简的 macOS 原生菜单栏语音输入工具。
 交付前在仓库根目录依次执行：
 
 ```bash
+python3 -m unittest Tests/test_architecture.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli

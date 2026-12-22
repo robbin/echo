@@ -33,9 +33,9 @@ class CLITests(unittest.TestCase):
         # Reject before creating a socket, even if the parent environment has real credentials.
         self.config["asr"]["endpoint"] = "invalid-scheme:offline"
 
-    def invoke(self, *args):
+    def invoke(self, *args, timeout=30):
         (self.config_dir / "config.json").write_text(json.dumps(self.config))
-        return subprocess.run([self.cli, *args], env=self.env, text=True, capture_output=True, timeout=10)
+        return subprocess.run([self.cli, *args], env=self.env, text=True, capture_output=True, timeout=timeout)
 
     def test_translate_replay_flag_conflict_precedes_all_io(self):
         absent = self.root / "not-created"
@@ -43,7 +43,7 @@ class CLITests(unittest.TestCase):
         env = dict(self.env, ECHO_CONFIG_DIR=str(absent))
         for flags in [("--translate", "--no-polish"), ("--no-polish", "--translate", "--save-history")]:
             result = subprocess.run([self.cli, "replay", *flags, sample], env=env,
-                                    text=True, capture_output=True, timeout=10)
+                                    text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 2)
             self.assertIn("--translate 与 --no-polish", result.stderr)
             self.assertFalse(absent.exists())

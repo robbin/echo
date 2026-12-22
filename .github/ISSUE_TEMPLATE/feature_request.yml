@@ -1,0 +1,17 @@
+name: Feature or improvement
+description: Propose a focused improvement aligned with Echo's minimal macOS design
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Minimal proposal
+      description: Keep aligned with AGENTS.md (pure Swift, zero dependencies, Foundation-only EchoCore, no Fn hijacking).
+    validations:
+      required: true
