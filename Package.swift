@@ -17,7 +17,7 @@ let package = Package(
             name: "EchoCore",
             path: "Sources/EchoCore",
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ]
         ),
         .executableTarget(
@@ -25,7 +25,7 @@ let package = Package(
             dependencies: ["EchoCore"],
             path: "Sources/EchoApp",
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -39,7 +39,7 @@ let package = Package(
             dependencies: ["EchoCore"],
             path: "Sources/EchoCLI",
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ]
         ),
         .executableTarget(
@@ -47,7 +47,7 @@ let package = Package(
             dependencies: ["EchoCore"],
             path: "Tests/EchoCoreTests",
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ]
         )
     ]

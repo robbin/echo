@@ -811,6 +811,43 @@ extension TestRunner {
             }
         }
 
+        await runTest("largeHTTPErrorPreservesStatusDespiteTinyResponseLimit") {
+            struct ErrorPage: LLMHTTPTransport {
+                let cancelled = Flag()
+
+                func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+                    let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                        continuation.yield(Data(repeating: 0x61, count: 8192))
+                        continuation.finish(throwing: URLError(.networkConnectionLost))
+                    }
+                    return LLMHTTPStream(statusCode: 503, contentType: "text/html", chunks: chunks) { cancelled.set() }
+                }
+            }
+            let http = ErrorPage()
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                    transport: http, maxResponseBytes: 1)
+            do {
+                _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                throw TestFailure(description: "HTTP error accepted")
+            } catch PolishError.httpError(let status, _) {
+                try expect(status == 503 && http.cancelled.isSet, "lost HTTP status or did not stop after prefix")
+            }
+        }
+
+        await runTest("responseLimitsClampToOneByte") {
+            var buffer = SSELineBuffer(maxLineBytes: -1)
+            try expect(try buffer.append(Data("a\n".utf8)) == ["a"], "line limit below one")
+            let http = FixedHTTP(contentType: "text/event-stream", body: ":")
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                    transport: http, maxResponseBytes: 0, maxSSELineBytes: -1)
+            do {
+                _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                throw TestFailure(description: "one-byte comment treated as content")
+            } catch PolishError.emptyResponse {
+                try expect(http.cancelled.isSet, "one-byte response was not closed")
+            }
+        }
+
         await runTest("responseLimitsCancelJSONAndSSEIncludingIgnoredFrames") {
             let json = #"{"choices":[{"message":{"content":"完成"}}]}"#
             let frame = #"data: {"choices":[{"delta":{"content":"完成"}}]}"#

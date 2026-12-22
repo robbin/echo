@@ -217,13 +217,16 @@ public enum AudioFormat {
 }
 
 /// Incremental PCM writer. Finalization reports both earlier write errors and close failures.
-public final class WAVWriter: @unchecked Sendable {
+public final class WAVWriter: Sendable {
+    private struct State {
+        let handle: FileHandle
+        var bytesWritten: UInt64 = 0
+        var closed = false
+        var writeError: AudioError?
+    }
+
     public let url: URL
-    private let handle: FileHandle
-    private var bytesWritten: UInt64 = 0
-    private var closed = false
-    private var writeError: AudioError?
-    private let lock = NSLock()
+    private let state: Locked<State>
 
     public convenience init(url: URL) throws {
         let fm = FileManager.default
@@ -254,49 +257,49 @@ public final class WAVWriter: @unchecked Sendable {
 
     package init(url: URL, handle: FileHandle) {
         self.url = url
-        self.handle = handle
+        state = Locked(State(handle: handle))
     }
 
     public func append(_ pcmChunk: Data) {
-        lock.withLock {
-            guard !closed, writeError == nil, !pcmChunk.isEmpty else { return }
-            guard UInt64(pcmChunk.count) <= UInt64(UInt32.max - 36) - bytesWritten else {
-                writeError = .ioFailed("WAV 超过 RIFF 长度上限")
+        state.withLock { state in
+            guard !state.closed, state.writeError == nil, !pcmChunk.isEmpty else { return }
+            guard UInt64(pcmChunk.count) <= UInt64(UInt32.max - 36) - state.bytesWritten else {
+                state.writeError = .ioFailed("WAV 超过 RIFF 长度上限")
                 return
             }
             do {
-                try handle.write(contentsOf: pcmChunk)
-                bytesWritten += UInt64(pcmChunk.count)
+                try state.handle.write(contentsOf: pcmChunk)
+                state.bytesWritten += UInt64(pcmChunk.count)
             } catch {
-                writeError = .ioFailed("追加 PCM 失败：\(error.localizedDescription)")
+                state.writeError = .ioFailed("追加 PCM 失败：\(error.localizedDescription)")
             }
         }
     }
 
     public var durationSeconds: Double {
-        lock.withLock { Double(bytesWritten) / Double(AudioFormat.bytesPerSecond) }
+        state.withLock { state in Double(state.bytesWritten) / Double(AudioFormat.bytesPerSecond) }
     }
 
     /// Synchronous and idempotent, including rethrowing the first failure on repeated close.
     public func close() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        if !closed {
-            closed = true
-            do {
-                try handle.seek(toOffset: 0)
-                try handle.write(contentsOf: AudioFormat.makeWAVHeader(dataByteCount: UInt32(bytesWritten)))
-                try handle.synchronize()
-            } catch {
-                writeError = writeError ?? .ioFailed("回写或同步 WAV 失败：\(error.localizedDescription)")
+        try state.withLock { state in
+            if !state.closed {
+                state.closed = true
+                do {
+                    try state.handle.seek(toOffset: 0)
+                    try state.handle.write(contentsOf: AudioFormat.makeWAVHeader(dataByteCount: UInt32(state.bytesWritten)))
+                    try state.handle.synchronize()
+                } catch {
+                    state.writeError = state.writeError ?? .ioFailed("回写或同步 WAV 失败：\(error.localizedDescription)")
+                }
+                do {
+                    try state.handle.close()
+                } catch {
+                    state.writeError = state.writeError ?? .ioFailed("关闭 WAV 失败：\(error.localizedDescription)")
+                }
             }
-            do {
-                try handle.close()
-            } catch {
-                writeError = writeError ?? .ioFailed("关闭 WAV 失败：\(error.localizedDescription)")
-            }
+            if let error = state.writeError { throw error }
         }
-        if let writeError { throw writeError }
     }
 
     deinit {

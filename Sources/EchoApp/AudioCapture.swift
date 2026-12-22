@@ -2,6 +2,7 @@ import AVFoundation
 import CoreAudio
 import EchoCore
 import Foundation
+import os
 
 enum AudioCaptureError: Error, LocalizedError {
     case permissionDenied
@@ -90,48 +91,41 @@ enum AudioCapture {
 
 /// One successful capture owns this monitor together with its ActiveSession.
 /// The timer releases this lock before touching the engine, UI or pipeline.
-final class SilenceMonitor: @unchecked Sendable {
+final class SilenceMonitor: Sendable {
     let startedAtUptimeNs: UInt64
-    private let lock = NSLock()
-    private var policy: SilenceAutoStop
+    private let policy: OSAllocatedUnfairLock<SilenceAutoStop>
 
     init(seconds: Int) {
         startedAtUptimeNs = AudioLevelBridge.nowUptimeNs()
-        policy = SilenceAutoStop(startedAt: startedAtUptimeNs, silenceAutoStopSeconds: seconds)
+        policy = OSAllocatedUnfairLock(initialState: SilenceAutoStop(
+            startedAt: startedAtUptimeNs, silenceAutoStopSeconds: seconds
+        ))
     }
 
     fileprivate func appendPCM(_ pcm: Data, at time: UInt64) {
-        lock.withLock { policy.appendPCM(pcm, at: time) }
+        policy.withLock { $0.appendPCM(pcm, at: time) }
     }
 
     func hasCaptureLoss(at time: UInt64) -> Bool {
-        lock.withLock { policy.hasCaptureLoss(at: time) }
+        policy.withLock { $0.hasCaptureLoss(at: time) }
     }
 
     func check(at time: UInt64, isHoldingInitiatingKey: Bool) -> SilenceAutoStop.Decision {
-        lock.withLock { policy.check(at: time, isHoldingInitiatingKey: isHoldingInitiatingKey) }
+        policy.withLock { $0.check(at: time, isHoldingInitiatingKey: isHoldingInitiatingKey) }
     }
 }
 
 /// Engine and observer lifetime are main-thread only. The tap shares only the locked converter state.
-final class CaptureSession: @unchecked Sendable {
+@MainActor
+final class CaptureSession {
     let chunks: AsyncStream<Data>
     private let levelBridge: AudioLevelBridge
     private let onInterruption: @MainActor () -> Void
-    @MainActor private var engine: AVAudioEngine?
-    @MainActor private var sinkNode: AVAudioSinkNode?
-    @MainActor private var observer: NSObjectProtocol?
-    @MainActor private var hasTapInstalled = false
-
-    private let stateLock = NSLock()
-    private var silenceMonitor: SilenceMonitor?
-    private var stopped = false
-    private var conversionFailed = false
-    private var converter: AVAudioConverter?
-    private var targetFormat: AVAudioFormat?
-    private var chunkBuffer = Data()
-    private var chunkContinuation: AsyncStream<Data>.Continuation?
-    private let chunkTargetBytes = AudioFormat.bytesPerSecond / 10
+    private var engine: AVAudioEngine?
+    private var sinkNode: AVAudioSinkNode?
+    private var observer: NSObjectProtocol?
+    private var hasTapInstalled = false
+    private let tap: OSAllocatedUnfairLock<TapState>
 
     fileprivate init(
         levelBridge: AudioLevelBridge,
@@ -139,12 +133,11 @@ final class CaptureSession: @unchecked Sendable {
     ) {
         let (stream, continuation) = AsyncStream<Data>.makeStream()
         chunks = stream
-        chunkContinuation = continuation
+        tap = OSAllocatedUnfairLock(initialState: TapState(chunkContinuation: continuation))
         self.levelBridge = levelBridge
         self.onInterruption = onInterruption
     }
 
-    @MainActor
     fileprivate func start(allowSink: Bool = true) throws -> CaptureSession {
         do {
             try startEngine(allowSink: allowSink)
@@ -161,7 +154,6 @@ final class CaptureSession: @unchecked Sendable {
         }
     }
 
-    @MainActor
     private func startEngine(allowSink: Bool) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -191,9 +183,9 @@ final class CaptureSession: @unchecked Sendable {
             throw AudioCaptureError.converterCreationFailed
         }
 
-        stateLock.withLock {
-            self.converter = converter
-            targetFormat = target
+        tap.withLock {
+            $0.converter = converter
+            $0.targetFormat = target
         }
         let requestedFormat = sinkNode == nil ? source : nil
         input.installTap(onBus: 0, bufferSize: 1024, format: requestedFormat) { @Sendable [weak self] buffer, _ in
@@ -215,17 +207,15 @@ final class CaptureSession: @unchecked Sendable {
     }
 
     /// Called only on the instance returned by start(), never on a failed dual-path attempt.
-    @MainActor
     func beginSilenceMonitoring(seconds: Int) -> SilenceMonitor {
-        stateLock.withLock {
+        tap.withLock {
             let monitor = SilenceMonitor(seconds: seconds)
-            silenceMonitor = monitor
+            $0.silenceMonitor = monitor
             return monitor
         }
     }
 
     /// Detect a disconnected device even if its notification is still queued on the main thread.
-    @MainActor
     @discardableResult
     func stop(drainTail: Bool) -> Bool {
         guard let engine else { return true }
@@ -243,23 +233,12 @@ final class CaptureSession: @unchecked Sendable {
             self.sinkNode = nil
         }
 
-        let complete = stateLock.withLock {
-            stopped = true
-            silenceMonitor = nil
-            if drainTail {
-                drainConverterLocked()
-                if !chunkBuffer.isEmpty { chunkContinuation?.yield(chunkBuffer) }
-            }
-            chunkBuffer.removeAll()
-            chunkContinuation?.finish()
-            chunkContinuation = nil
-            return !conversionFailed
-        }
+        let complete = tap.withLock { $0.finish(drainTail: drainTail) }
         engine.reset()
         self.engine = nil
-        stateLock.withLock {
-            converter = nil
-            targetFormat = nil
+        tap.withLock {
+            $0.converter = nil
+            $0.targetFormat = nil
         }
         return wasRunning && complete
     }
@@ -306,54 +285,83 @@ final class CaptureSession: @unchecked Sendable {
         }
     }
 
-    private func process(_ input: AVAudioPCMBuffer) {
+    nonisolated private func process(_ input: AVAudioPCMBuffer) {
         guard input.frameLength > 0 else { return }
-        let pcm: Data? = stateLock.withLock {
-            guard !stopped, !conversionFailed, let converter, let targetFormat else { return nil }
-            guard input.format == converter.inputFormat else {
-                conversionFailedLocked()
-                return nil
-            }
-            let ratio = targetFormat.sampleRate / input.format.sampleRate
-            let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 64
-            guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
-                conversionFailedLocked()
-                return nil
-            }
-
-            var consumed = false
-            var error: NSError?
-            let status = converter.convert(to: output, error: &error) { _, status in
-                guard !consumed else {
-                    status.pointee = .noDataNow
-                    return nil
+        // AVAudioPCMBuffer is borrowed from this callback. Consume it synchronously, never send or store it.
+        let pcm: Data? = tap.withLockUnchecked { state in
+            guard !state.stopped, !state.conversionFailed else { return nil }
+            let pcm = state.convert(input)
+            if state.conversionFailed {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.engine != nil else { return }
+                    self.onInterruption()
                 }
-                consumed = true
-                status.pointee = .haveData
-                return input
             }
-            guard status != .error, error == nil else {
-                conversionFailedLocked()
-                return nil
-            }
-            return appendLocked(output)
+            return pcm
         }
         if let pcm {
             let metrics = AudioFormat.shortWindowMetrics(pcm16Data: pcm)
             levelBridge.writeTap(metrics: metrics, uptimeNs: AudioLevelBridge.nowUptimeNs())
         }
     }
+}
 
-    private func conversionFailedLocked() {
-        conversionFailed = true
-        guard !stopped else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.engine != nil else { return }
-            self.onInterruption()
+/// Accessed only under CaptureSession.tap, including the final converter drain.
+private struct TapState: Sendable {
+    var silenceMonitor: SilenceMonitor?
+    var stopped = false
+    var conversionFailed = false
+    var converter: AVAudioConverter?
+    var targetFormat: AVAudioFormat?
+    var chunkBuffer = Data()
+    private(set) var chunkContinuation: AsyncStream<Data>.Continuation?
+    private let chunkTargetBytes = AudioFormat.bytesPerSecond / 10
+
+    mutating func finish(drainTail: Bool) -> Bool {
+        stopped = true
+        silenceMonitor = nil
+        if drainTail {
+            drainConverter()
+            if !chunkBuffer.isEmpty { chunkContinuation?.yield(chunkBuffer) }
         }
+        chunkBuffer.removeAll()
+        chunkContinuation?.finish()
+        chunkContinuation = nil
+        return !conversionFailed
     }
 
-    private func drainConverterLocked() {
+    mutating func convert(_ input: AVAudioPCMBuffer) -> Data? {
+        guard let converter, let targetFormat else { return nil }
+        guard input.format == converter.inputFormat else {
+            conversionFailed = true
+            return nil
+        }
+        let ratio = targetFormat.sampleRate / input.format.sampleRate
+        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * ratio)) + 64
+        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            conversionFailed = true
+            return nil
+        }
+
+        var consumed = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, status in
+            guard !consumed else {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return input
+        }
+        guard status != .error, error == nil else {
+            conversionFailed = true
+            return nil
+        }
+        return append(output)
+    }
+
+    private mutating func drainConverter() {
         guard let converter, let targetFormat, !conversionFailed else { return }
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 1600) else {
             conversionFailed = true
@@ -371,15 +379,15 @@ final class CaptureSession: @unchecked Sendable {
                 return
             }
             // The final call can still carry samples, even when returning endOfStream.
-            _ = appendLocked(output)
+            _ = append(output)
             if status == .endOfStream || output.frameLength == 0 || conversionFailed { return }
         }
     }
 
-    private func appendLocked(_ buffer: AVAudioPCMBuffer) -> Data? {
+    private mutating func append(_ buffer: AVAudioPCMBuffer) -> Data? {
         guard buffer.frameLength > 0 else { return nil }
         guard let samples = buffer.int16ChannelData?[0] else {
-            conversionFailedLocked()
+            conversionFailed = true
             return nil
         }
         let pcm = Data(bytes: samples, count: Int(buffer.frameLength) * AudioFormat.bytesPerSample)

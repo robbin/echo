@@ -24,6 +24,14 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 离线测试通过 `package` 级构造器替换 HTTP 流、WebSocket、ASR 会话与润色闭包，可单独指定录音目录，不改变 App 和 CLI 的公开调用方式。HTTP 流按字节切行，完整行才解码 UTF-8，收到 `[DONE]` 后停止读取。
 
+### 代码分层与并发边界
+
+四个 SwiftPM target 均使用 Swift 6 语言模式。`EchoCore` 仅依赖 Foundation，同步共享状态由 `Locked<Value>` 封装，锁内不跨异步等待。生产代码只有该锁和继承 `NSObject` 的 `WebSocketTaskObserver` 使用 `@unchecked Sendable`。
+
+- App：`EchoAppDelegate` 管理生命周期、配置和状态栏，`+Session` 负责热键、采集、输出与取消，`+Menu` 负责菜单及动作。三者共用主执行器上的会话状态。后台 AX 采样后将窗口引用一次性移交主执行器，跨会话比较不离开主执行器。
+- ASR：`RealtimeASRProtocol` 解析事件并累积转写，`RealtimeASRDiagnostics` 定义传输接口、观测快照与结果，`DashScopeRealtimeASR` 持有 WebSocket 实现和连接状态机。
+- LLM：`TranscriptChunker` 切分原文并定义拼接规则，`PromptBuilder` 组装提示词，`LLMStreamParser` 定义流接口、解析 SSE/JSON 并适配推理参数。`Polisher` 负责 HTTP 传输、请求编排、结果校验与进度。
+
 ### App 会话与采集顺序
 
 - 主线程沿用 `idle → starting → recording → polishing → idle`，`polishing` 同时承载整理、直译和历史操作。主热键组读取进程内的 `defaultOutputMode`（启动时为 `.polish`，只允许空闲时切换，不写配置）；翻译热键组固定选 `.translateToEnglish`。录音中再次按键只停录，不改变输出模式。启动和处理时忽略新的录音热键按下事件；启动期间长按发起键后松手可取消启动。
@@ -35,7 +43,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - `EchoCore.WindowSnapshot` 将可发送的应用基础名与不可序列化的会话标识分开。两端的窗口 UUID、有效 PID、bundle 标识、应用名和去除首尾空白的完整标题必须存在且一致。空白、仅为应用名、含控制字符或超过 1024 UTF-8 字节的标题不参与匹配，不截断比较。任一条件不满足或缺少快照时，首次落盘即设 `disableRecentHistory: true`，不按显示名回退。快照比较和跨进程合并保留已落盘的禁用决定。
 - `OverlayMode` 区分菜单和会话提示。显示声波或整理进度时，历史复制仍写剪贴板，菜单提示不改变浮窗模式或自动隐藏计时；当前会话的完成、取消及错误提示仍可显示。
 - 每次录音独占引擎、转换器与 `AudioLevelBridge`。输入节点输出为 1～8 声道 Float32 时，先连接 `AVAudioSinkNode`，复核输出格式后用 `format: nil` 安装录音 tap。双路启动抛错时完整停止失败实例，清空桥接，用新引擎和新音频流重试一次纯 `installTap`。其他格式直接走纯 tap。
-- tap 在锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
+- `CaptureSession` 在主执行器管理引擎和监听器。tap 回调只同步借用输入缓冲区，在 `OSAllocatedUnfairLock<TapState>` 锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
 - 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。
 - `AudioMuteController` 管理延迟静音及 CoreAudio 访问，`OutputMuteStateMachine` 仅记录 Echo 成功静音的通道。优先使用主通道；不可设时按输出流配置累计声道数，最多探测 64 个通道，未知时回退 1、2，仅操作可设通道。恢复时跳过已解除静音或不再可设的通道；在线设备最多尝试两次，仅保留持续失败的通道并提示。离线即清空状态。下次静音前重新检查，若切换了默认输出则尝试释放旧设备一次，随后独立处理新设备。
 
@@ -54,11 +62,11 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 ### 录音电平与浮窗刷新
 
-- sink 只供显示。实时回调逐声道计算线性峰值和均方值，取最强声道，避免空闲声道稀释音量。回调不分配堆内存、不调度任务、不做对数运算；以 `os_unfair_lock_trylock` 写入独立槽，抢锁失败只丢本次显示采样。tap 按 320 样本（20 ms）统计峰值、末窗、最大纯 RMS 和活跃窗数，另槽尝试加锁写入，冲突时仅丢弃显示采样。两路均不改变静默判断、WAV 或 ASR 数据。
+- sink 只供显示。实时回调逐声道计算线性峰值和均方值，取最强声道，避免空闲声道稀释音量。回调不分配堆内存、不调度任务、不做对数运算；以 `OSAllocatedUnfairLock.withLockIfAvailable` 写入独立槽，抢锁失败只丢本次显示采样。tap 按 320 样本（20 ms）统计峰值、末窗、最大纯 RMS 和活跃窗数，另槽尝试加锁写入，冲突时仅丢弃显示采样。两路均不改变静默判断、WAV 或 ASR 数据。
 - `MeterSourceSelector` 优先显示 sink，帧间保持 45 ms，之后自然回落，超过 250 ms 无新样本才切回 tap。tap 首帧取峰值，之后取末窗，180 ms 过期；切源不重放已消费的峰值。显示幅度取 RMS 和 0.55 倍峰值的较大者，在 −52 至 −10 dBFS 间归一化后取 0.82 次幂。
 - `WaveformMeter` 跟踪底噪和会话峰值，按帧间隔做指数平滑，视觉步长最多 100 ms。柱高起音／回落时间常数为 12／130 ms，红点光晕为 15／140 ms。15 柱共用当前包络，按中心距离对称加权，不缓存外圈历史帧。
 - 胶囊提示只使用静默策略的结果，不使用显示帧的语音判断。`RecordingReminder` 优先级为音频或静音恢复告警、静默倒计时、首次未检测到声音、普通录音。倒计时无提示音，保留 EN、时长与取消按钮。
-- 录音时主线程通过面板内容视图的 `CADisplayLink` 在主运行循环 `.common` 模式逐帧取样，无法创建时用 60 Hz 计时器。只有快照变化才通知独立的 `Canvas` 子视图，绘制不推进状态、不叠加隐式动画。提醒仅在优先级或内容变化时通知胶囊。进入整理、显示会话提示、隐藏或退出时立即停帧、清空提醒并解绑会话，被拦截的菜单提示不影响录音。
+- 录音时主线程通过面板内容视图的 `CADisplayLink` 在主运行循环 `.common` 模式逐帧取样，无法创建时用 60 Hz 计时器。只有快照变化才通知独立的 `Canvas` 子视图，绘制不推进状态、不叠加隐式动画。提醒仅在优先级或内容变化时通知胶囊。进入整理、显示会话提示、隐藏或退出时立即停帧、清空提醒并解绑会话，被拦截的菜单提示不影响录音。若控制器已释放，帧代理在下一次回调主动注销驱动。
 
 ### 热键与剪贴板
 
@@ -133,8 +141,8 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
 - 无法解析、缺少事件类型或关键转写字段错误的报文记为协议异常，保留已有临时文本，未知扩展事件忽略。空白 `completed` 将已有 partial 和 stash 收入句段。统计 `input_audio_buffer.speech_started` 和有效 `completed` 事件，不改变分句。
 - 仅采集正常、未发生重连、合法确认结束、无协议或传输故障、无丢片且 WAV 正常关闭的空转写可按静音删除。重连后最终转写为空时，一律写入 `asr_failed` 并保留 `pending/` 中的 WAV。`speech_started` 跨连接累计，仅用于诊断，不参与静音判定。首次成功发出 PCM 前重连且完整补发，有原文可正常完成。发出过 PCM 后重连始终有告警。未发队列与两层缓冲溢出合计为未送达字节数。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
-- App 只持有一个 `HistoryStore`。`transactionLock` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
-- `snapshotLock` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
+- App 只持有一个 `HistoryStore`。`Locked<Transaction>` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
+- `Locked<Snapshot>` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
 - 所有新 WAV 先写入 `recordings/pending/`（`0700`）。在途、异常退出、未写入历史、`raw_saved` / `asr_failed` / `polish_failed` 或存在 `asrWarning` / `audioWarning` 的录音留在此处，即使历史条目被挤出也不清理。仅 `completed` 且无告警时，以不覆盖已有文件的原子重命名将 WAV 移到顶层，更新路径后提交历史。若更新后不再是无告警的完成记录（例如短句透传后手动重试失败），在同一写事务中把仍存在的顶层 WAV 移回 `pending/` 并更新 `audioPath`。两个方向都使用 `renamex_np` 和 `RENAME_EXCL`，目标冲突则中止提交。历史落盘失败时回滚移动；若中途退出或回滚失败，下次写入先按 `pending/.promoting` 和磁盘历史恢复：仅当无告警的完成记录仍指向顶层时恢复到顶层，否则保护在 `pending/`。只对顶层普通 WAV 执行配额（默认 1000 条）。
 - 所有新记录（包括 `asr_failed` 和关闭 LLM 的录音）写 `activeAppIsBaseName: true`。`activeApp` 只取停录时可确认的应用基础名，缺失为 `nil`。来源标记参与快照比较。旧行未标记，可能是应用名、组合标签或纯标题；不批量迁移，不猜测或提升其可信度。重试和临时翻译只传 `trustedAppName`，旧行省略场景，两种操作均不读取最近历史。
 - 首次保存即写入 `outputMode`（`polish` 或 `translate_to_english`）。旧行缺省按中文处理；未知字符串原样保存并纳入快照，不作中文上文，也不允许按已知模式重试覆盖。两种模式都将最终稿写入 `polishedText`。英文模式禁止跳过、空译文和原文回退：失败写入 `polish_failed` 与错误信息，录音留在 `pending/`；采集中断有原文时保留带告警的 `raw_saved`，跳过翻译且不输出。
@@ -209,7 +217,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、推理档位、编号、接缝方向与长文分段提醒。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
 - `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
 
-LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。每次请求的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
+LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应只读前 4096 字节做脱敏摘要，保留状态码。HTTP 200 的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
 
 `SSEChunkParser` 从 `delta.content` 或兼容的 `message.content` 取正文，按帧拼接，保留跨帧换行。`reasoning`、`reasoning_content` 和 `: keep-alive` 不计入进度或结果；思考帧中的空或 `null` 正文不推进计数，同帧有正文则只取正文。只有思考没有正文时报 `.emptyResponse`。思考期间仍可取消并关闭读取。
 

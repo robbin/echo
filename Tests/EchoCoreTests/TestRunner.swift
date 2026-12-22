@@ -58,7 +58,7 @@ final class TestRunner {
         do {
             try await runner.runSuite()
         } catch {
-            fputs("Test setup or cleanup failed: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("Test setup or cleanup failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
         print("EchoCore: \(runner.passed) passed, \(runner.failed) failed, \(runner.passed + runner.failed) total")
@@ -107,7 +107,7 @@ final class TestRunner {
             print("PASS \(name)")
         } catch {
             failed += 1
-            fputs("FAIL \(name): \(error)\n", stderr)
+            FileHandle.standardError.write(Data("FAIL \(name): \(error)\n".utf8))
         }
     }
 }
