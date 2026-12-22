@@ -67,7 +67,8 @@ if [[ -z "$SOURCE_HOST" ]]; then
   exit 1
 fi
 
-RSYNC_ARGS=(-az --itemize-changes)
+umask 077
+RSYNC_ARGS=(-rlzt --no-perms --itemize-changes)
 if [[ "$DRY_RUN" == true ]]; then
   RSYNC_ARGS+=(--dry-run)
 fi
@@ -80,18 +81,40 @@ else
   SYNC_DESC="config.json, vocab.txt"
 fi
 
-if [[ "$DRY_RUN" == false ]]; then
-  mkdir -p "$LOCAL_CONFIG_DIR"
-  chmod 700 "$LOCAL_CONFIG_DIR"
-fi
-
 echo "==> Pulling ${SYNC_DESC} from ${SOURCE_HOST}:${REMOTE_CONFIG_DIR}/ -> ${LOCAL_CONFIG_DIR}/"
-rsync "${RSYNC_ARGS[@]}" "${SOURCE_HOST}:${REMOTE_CONFIG_DIR}/" "${LOCAL_CONFIG_DIR}/"
-
-if [[ "$DRY_RUN" == false ]]; then
-  [[ -f "$LOCAL_CONFIG_DIR/config.json" ]] && chmod 600 "$LOCAL_CONFIG_DIR/config.json"
-  [[ -f "$LOCAL_CONFIG_DIR/vocab.txt" ]] && chmod 600 "$LOCAL_CONFIG_DIR/vocab.txt"
-  echo "==> Sync complete."
-else
+if [[ "$DRY_RUN" == true ]]; then
+  rsync "${RSYNC_ARGS[@]}" "${SOURCE_HOST}:${REMOTE_CONFIG_DIR}/" "${LOCAL_CONFIG_DIR}/"
   echo "==> Dry run complete (no files modified)."
+  exit 0
 fi
+
+mkdir -p "$LOCAL_CONFIG_DIR"
+chmod 700 "$LOCAL_CONFIG_DIR"
+stage="$(mktemp -d "$LOCAL_CONFIG_DIR/.sync.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+chmod 700 "$stage"
+rsync "${RSYNC_ARGS[@]}" "${SOURCE_HOST}:${REMOTE_CONFIG_DIR}/" "$stage/"
+
+# Never follow links from the source or move a file into a directory by mistake.
+files=(vocab.txt)
+if [[ "$VOCAB_ONLY" == false ]]; then
+  files+=(config.json)
+fi
+for name in "${files[@]}"; do
+  if [[ -L "$stage/$name" || ( -e "$stage/$name" && ! -f "$stage/$name" ) || -d "$LOCAL_CONFIG_DIR/$name" ]]; then
+    echo "Error: expected a regular file for $name." >&2
+    exit 1
+  fi
+done
+if [[ "$VOCAB_ONLY" == false && -f "$stage/config.json" ]]; then
+  if ! python3 -m json.tool "$stage/config.json" >/dev/null 2>&1; then
+    echo "Error: invalid config.json; local files unchanged." >&2
+    exit 1
+  fi
+fi
+for name in "${files[@]}"; do
+  [[ -f "$stage/$name" ]] || continue
+  chmod 600 "$stage/$name"
+  mv -f "$stage/$name" "$LOCAL_CONFIG_DIR/$name"
+done
+echo "==> Sync complete."

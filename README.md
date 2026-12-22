@@ -68,7 +68,7 @@ chmod 600 ~/.config/echo/config.json
 
 Fill in `asr.apiKey` / `llm.apiKey` or leave them empty to read `DASHSCOPE_API_KEY` and `OLLAMA_API_KEY` / `DEEPSEEK_API_KEY` from your environment. Optional personal vocabulary lives at `~/.config/echo/vocab.txt` (see [vocab.example.txt](vocab.example.txt)).
 
-For full configuration tables, hotkey customization, `silenceAutoStopSeconds`, `latency.log` diagnostics, and `echo-cli` flags, see [README.zh-CN.md](README.zh-CN.md) and [docs/design.md](docs/design.md).
+Echo rejects out-of-range numeric settings. For configuration ranges and defaults, hotkey customization, `silenceAutoStopSeconds`, `latency.log` diagnostics, and `echo-cli` flags, see [README.zh-CN.md](README.zh-CN.md) and [docs/design.md](docs/design.md).
 
 ## CLI & Offline Verification
 

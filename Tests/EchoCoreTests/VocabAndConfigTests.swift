@@ -621,6 +621,125 @@ extension TestRunner {
             }
         }
 
+        await runTest("numericConfigChecksBoundsWithFullCodingPath") {
+            let cases: [(String, String, String, String, String)] = [
+                ("asr.vadThreshold", "-0.01", "0", "1", "1.01"),
+                ("asr.vadSilenceMs", "99", "100", "60000", "60001"),
+                ("llm.temperature", "-0.1", "0", "2", "2.01"),
+                ("llm.timeoutSeconds", "0", "0.001", "3600", "3600.1"),
+                ("llm.minCharsToPolish", "-1", "0", "10000", "10001"),
+                ("llm.chunkPolishThresholdChars", "-1", "0", "1000000", "1000001"),
+                ("llm.chunkTargetChars", "0", "1", "100000", "100001"),
+                ("llm.maxConcurrentChunks", "0", "1", "32", "33"),
+                ("historyLimit", "0", "1", "100000", "100001"),
+                ("keepAudioRecordings", "-1", "0", "100000", "100001"),
+                ("pasteRestoreDelayMs", "-1", "0", "60000", "60001")
+            ]
+            let decoder = JSONDecoder()
+            decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+                positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN"
+            )
+            for (path, below, low, high, above) in cases {
+                let keys = path.split(separator: ".").map(String.init)
+                func decode(_ token: String) throws -> EchoConfig {
+                    let json = keys.reversed().reduce(token) { #"{ "\#($1)": \#($0) }"# }
+                    return try decoder.decode(EchoConfig.self, from: Data(json.utf8))
+                }
+                for bound in [low, high] {
+                    let encoded = try JSONEncoder().encode(decode(bound))
+                    var value: Any? = try JSONSerialization.jsonObject(with: encoded)
+                    for key in keys { value = (value as? [String: Any])?[key] }
+                    try expect((value as? NSNumber)?.doubleValue == Double(bound), "lost boundary \(path)=\(bound)")
+                }
+                for invalid in [below, above, #""Inf""#, #""NaN""#, "true"] {
+                    do {
+                        _ = try decode(invalid)
+                        throw TestFailure(description: "accepted \(path)=\(invalid)")
+                    } catch DecodingError.dataCorrupted(let error) {
+                        try expect(error.codingPath.map(\.stringValue) == keys && error.debugDescription.contains("必须"),
+                                   "missing path or description for \(path)")
+                    }
+                }
+            }
+        }
+
+        await runTest("privateConfigReplacesInodeAndCleansTemporaryFileOnRenameFailure") {
+            let fm = FileManager.default
+            let dir = root.appendingPathComponent("replace")
+            let file = dir.appendingPathComponent("config.json")
+            let old = dir.appendingPathComponent("old")
+            try ConfigLoader.save(EchoConfig(historyLimit: 12), to: file)
+            try fm.linkItem(at: file, to: old)
+            try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: old.path)
+            try ConfigLoader.save(EchoConfig(historyLimit: 13), to: file)
+            try expect(try permissions(file) == 0o600 && ConfigLoader.load(from: file).historyLimit == 13, "new file")
+            try expect(try permissions(old) == 0o644 && ConfigLoader.load(from: old).historyLimit == 12, "in-place write")
+            let blocked = dir.appendingPathComponent("blocked")
+            try fm.createDirectory(at: blocked, withIntermediateDirectories: false)
+            do {
+                try ConfigLoader.save(EchoConfig(), to: blocked)
+                throw TestFailure(description: "overwrote a directory")
+            } catch is POSIXError {}
+            try expect(try fm.contentsOfDirectory(atPath: dir.path).sorted() == ["blocked", "config.json", "old"],
+                       "private temp leaked on error")
+        }
+
+        await runTest("menuIdleReloadsBeforeBothTogglesAndBusyPreservesSession") {
+            try withConfigDirectory(root.appendingPathComponent("menu")) {
+                let session = EchoConfig(historyLimit: 42)
+                var disk = EchoConfig(hotkeyMode: .toggle, historyLimit: 99, muteBackgroundAudio: false)
+                try ConfigLoader.save(disk)
+                var reloads = 0
+                func reload() -> EchoConfig? {
+                    reloads += 1
+                    return try? ConfigLoader.load()
+                }
+                let busy = try MenuConfigToggle.muteBackgroundAudio.apply(current: session, isIdle: false, reloadConfig: reload)
+                var expected = session
+                expected.muteBackgroundAudio = false
+                try expect(busy == expected && reloads == 0, "busy changed session or flipped disk instead of UI")
+                try expect(try ConfigLoader.load() == disk, "busy clobbered external edits")
+                let ignored = try MenuConfigToggle.hotkeyMode.apply(current: session, isIdle: false, reloadConfig: reload)
+                try expect(ignored == nil && reloads == 0, "busy hotkey toggle applied")
+                let hotkey = try MenuConfigToggle.hotkeyMode.apply(current: session, isIdle: true, reloadConfig: reload)
+                disk.hotkeyMode = .hybrid
+                try expect(try hotkey == disk && ConfigLoader.load() == disk, "hotkey ignored fresh config")
+                let mute = try MenuConfigToggle.muteBackgroundAudio.apply(current: session, isIdle: true, reloadConfig: reload)
+                disk.muteBackgroundAudio = true
+                try expect(try mute == disk && reloads == 2 && ConfigLoader.load() == disk, "idle mute did not reload")
+            }
+        }
+
+        await runTest("menuReadAndSaveFailuresNeverPublishToggle") {
+            try withConfigDirectory(root.appendingPathComponent("menu-errors")) {
+                let session = EchoConfig()
+                let malformed = Data("{broken".utf8)
+                try EchoPaths.ensureDirectories()
+                try malformed.write(to: EchoPaths.configFile)
+                for idle in [false, true] {
+                    do {
+                        _ = try MenuConfigToggle.muteBackgroundAudio.apply(current: session, isIdle: idle, reloadConfig: { nil })
+                        throw TestFailure(description: "overwrote corrupt config")
+                    } catch MenuConfigToggle.Failure.read {}
+                    try expect(try Data(contentsOf: EchoPaths.configFile) == malformed, "damaged file changed")
+                }
+                for toggle in [MenuConfigToggle.hotkeyMode, .muteBackgroundAudio] {
+                    for idle in [false, true] where idle || toggle == .muteBackgroundAudio {
+                        var published = session
+                        do {
+                            published = try toggle.apply(current: session, isIdle: idle, reloadConfig: { session },
+                                                         read: { nil }, save: { _ in throw CocoaError(.fileWriteNoPermission) }) ?? session
+                            throw TestFailure(description: "failed save reported success")
+                        } catch MenuConfigToggle.Failure.save(let cause) {
+                            try expect((cause as? CocoaError)?.code == .fileWriteNoPermission && published == session,
+                                       "published an unsaved toggle")
+                            try expect(toggle.saveErrorPrefix.hasPrefix("保存"), "missing save error prefix")
+                        }
+                    }
+                }
+            }
+        }
+
         await runTest("configFirstLoadAndSave") {
             try withConfigDirectory(root.appendingPathComponent("first-load")) {
                 var config = try ConfigLoader.load()

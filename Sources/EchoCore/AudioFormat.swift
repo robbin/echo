@@ -41,13 +41,13 @@ public enum AudioFormat {
     /// Maps typical speech dynamics (-52 dBFS noise floor ... -12 dBFS loud peak) onto 0...1 with a mild
     /// contrast curve so soft speech is clearly visible while loud peaks remain well differentiated.
     public static func rmsLevel(pcm16Data: Data) -> Float {
-        let sampleCount = pcm16Data.count / 2
+        let sampleCount = pcm16Data.count / bytesPerSample
         guard sampleCount > 0 else { return 0 }
         var sumSquares: Double = 0
         pcm16Data.withUnsafeBytes { rawBuffer in
-            guard let ptr = rawBuffer.bindMemory(to: Int16.self).baseAddress else { return }
             for i in 0..<sampleCount {
-                let sample = Double(Int16(littleEndian: ptr[i])) / 32768.0
+                let value = rawBuffer.loadUnaligned(fromByteOffset: i * bytesPerSample, as: Int16.self)
+                let sample = Double(Int16(littleEndian: value)) / 32768.0
                 sumSquares += sample * sample
             }
         }

@@ -1047,52 +1047,48 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(EchoPaths.configDirectory)
     }
 
-    @objc private func toggleHotkeyMode() {
-        guard case .idle = state else { return }
-        defer { updateStatusBarAppearance() }
-        guard reloadConfig() else {
-            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5, source: .menu)
-            return
-        }
-        let saveErrorPrefix = "保存热键模式失败："
-        var updated = config
-        updated.hotkeyMode = config.hotkeyMode == .hybrid ? .toggle : .hybrid
+    private func applyMenuToggle(_ toggle: MenuConfigToggle) -> Bool {
+        let idle = state == .idle
         do {
-            try ConfigLoader.save(updated)
-            appliedConfigDate = configModificationDate
+            guard let updated = try toggle.apply(current: config, isIdle: idle, reloadConfig: {
+                reloadConfig() ? config : nil
+            }) else { return false }
+            if idle { appliedConfigDate = configModificationDate }
             config = updated
-            gestureMachine.mode = config.hotkeyMode
-            if lastErrorText?.hasPrefix(saveErrorPrefix) == true { lastErrorText = nil }
+            if lastErrorText?.hasPrefix(toggle.saveErrorPrefix) == true { lastErrorText = nil }
+            return true
         } catch {
-            let message = saveErrorPrefix + error.localizedDescription
-            lastErrorText = message
+            let message: String
+            switch error {
+            case .read:
+                message = "读取配置失败，未覆盖 config.json"
+            case .save(let cause):
+                message = toggle.saveErrorPrefix + cause.localizedDescription
+                lastErrorText = message
+            }
             overlay.showToast(message, isError: true, duration: 2.5, source: .menu)
+            return false
         }
     }
 
+    @objc private func toggleHotkeyMode() {
+        defer { updateStatusBarAppearance() }
+        guard applyMenuToggle(.hotkeyMode) else { return }
+        gestureMachine.mode = config.hotkeyMode
+    }
+
     @objc private func toggleMuteBackgroundAudio() {
-        guard reloadConfig() else {
-            overlay.showToast("读取配置失败，未覆盖 config.json", isError: true, duration: 2.5, source: .menu)
-            return
-        }
-        config.muteBackgroundAudio.toggle()
+        defer { updateStatusBarAppearance() }
+        guard applyMenuToggle(.muteBackgroundAudio) else { return }
         if !config.muteBackgroundAudio {
             if let session = activeSession {
                 restoreAudio(for: session)
             } else if !audioMuteController.restoreIfNeeded() {
                 lastErrorText = Self.restoreWarning
                 overlay.showToast(Self.restoreWarning, isError: true, duration: 4)
-                updateStatusBarAppearance()
             }
         } else if case .recording = state {
             audioMuteController.muteForRecording(delayMs: 0)
-        }
-        do {
-            try ConfigLoader.save(config)
-        } catch {
-            let message = "保存静音设置失败：\(error.localizedDescription)"
-            lastErrorText = message
-            overlay.showToast(message, isError: true, duration: 2.5, source: .menu)
         }
     }
 

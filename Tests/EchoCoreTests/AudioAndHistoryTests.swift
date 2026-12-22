@@ -3,6 +3,14 @@ import Foundation
 
 extension TestRunner {
     func audioAndHistoryTests() async {
+        await runTest("rmsHandlesOddOffsetAndTrailingByte") {
+            let aligned = Data(repeating: 0x08, count: 128)
+            let sliced = (Data([0]) + aligned + Data([0x7f])).dropFirst()
+            let level = AudioFormat.rmsLevel(pcm16Data: aligned)
+            try expect(sliced.startIndex == 1 && level > 0 && level < 1, "invalid PCM fixture")
+            try expect(AudioFormat.rmsLevel(pcm16Data: sliced) == level, "misaligned RMS or partial sample read")
+        }
+
         await runTest("historyOutputModePreservesFutureValuesAndDetectsStaleSnapshots") {
             let dir = root.appendingPathComponent("history-modes")
             let file = dir.appendingPathComponent("entries.jsonl")

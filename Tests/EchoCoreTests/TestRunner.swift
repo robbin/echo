@@ -89,6 +89,8 @@ final class TestRunner {
         await clipboardTests()
         await hotkeyTests()
         await audioAndHistoryTests()
+        await outputMuteTests()
+        await asyncTimeoutTests()
         await waveformMeterTests()
         await silenceTests()
         await polisherTests()

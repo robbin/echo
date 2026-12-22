@@ -240,28 +240,31 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ### 常用配置项说明
 
+数值超出下表范围时，Echo 会拒绝加载配置。录音期间从菜单切换静音只更新这一项，其他磁盘改动等本次会话结束后生效。
+
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `asr.endpoint` | 百炼 `qwen3-asr-flash-realtime` | 实时语音识别 WebSocket 地址 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
-| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
+| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度（0～1）与静默切句时长（100～60000 毫秒） |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
 | `llm.reasoningEffort` | `"low"` | 新装基础档位，中文直接使用。`"none"` 关闭思考；显式档位优先于旧开关 |
 | `llm.translateReasoningEffort` | `"high"` | 只覆盖英文直译；缺省、`null`、空串或纯空白均继承基础档位 |
 | `llm.disableThinking` | `false` | 旧配置兼容字段。仅基础档位缺省、`null` 或空白时生效：`true` 关闭，`false` 沿用服务商默认；旧文件缺少此字段按 `true` 处理 |
-| `llm.temperature` | `0.1` | 请求开启思考时省略，关闭思考或沿用服务商默认时发送 |
-| `llm.minCharsToPolish` | `4` | 仅限制中文自动整理；手动重试和英文直译不受此限制 |
-| `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
-| `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
+| `llm.temperature` | `0.1` | 0～2。请求开启思考时省略，关闭思考或沿用服务商默认时发送 |
+| `llm.timeoutSeconds` | `120` | 请求超时秒数，大于 0 且不超过 3600 |
+| `llm.minCharsToPolish` | `4` | 0～10000。仅限制中文自动整理；手动重试和英文直译不受此限制 |
+| `llm.chunkPolishThresholdChars` | `1800` | 0～1000000。去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
+| `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数（1～100000）与最大并发段数（1～32） |
 | `silenceAutoStopSeconds` | `60` | 连续静默后结束录音的秒数，整数 `20`～`600`，`0` 关闭；缺省或 `null` 为 60。与服务端静默切句独立 |
 | `hotkeyMode` | `"hybrid"` | 短按开关，长按满 400 毫秒松手即停；`"toggle"` 仅点按开关 |
 | `hotkey` | `Option+Space` / `Option+E` | 主热键，按默认输出模式录音。接受热键对象数组或旧版单对象，`[]` 无效 |
 | `translateHotkey` | `Option+Shift+Space` / `Option+Shift+E` | 单次英文直译，接受数组或单对象。`null` 或 `[]` 关闭这组热键 |
-| `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |
-| `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 最多保留份数 |
+| `historyLimit` | `1000` | 本地历史保留 1～100000 条（菜单栏下拉只展示最新 20 条） |
+| `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 保留上限，0～100000 份 |
 | `muteBackgroundAudio` | `true` | 录音期间自动静音默认输出设备，结束或取消后恢复原状态（也可在菜单栏一键切换） |
 | `interactionSounds` | `false` | 是否播放开始、结束与取消提示音 |
-| `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
+| `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（0～60000 毫秒，实际最低 80） |
 | `fallbackToRawOnPolishError` | `true` | 仅控制中文整理失败时是否回退输出 ASR 原文，英文直译始终不回退 |
 
 排版与并发分块是两件事。每块原文去掉首尾空白后达到 150 字，Echo 会提醒模型在语义推进、转折或举例处自然分段。单一意思不硬拆，明显换题的短文也可分段。段间空一行，连续列表项只换行一次。

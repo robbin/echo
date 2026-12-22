@@ -80,7 +80,7 @@ struct ActiveWindowContext {
     @MainActor
     static func secureInputState(pid: pid_t) async -> SecureInputState {
         let deadline = ContinuousClock.now + .milliseconds(50)
-        let probe = Task.detached(priority: .userInitiated) { () -> SecureInputState in
+        let result = await raceWithTimeout(deadline: deadline, fallback: SecureInputState.unknown) {
             guard pid > 0, !Task.isCancelled, ContinuousClock.now < deadline, AXIsProcessTrusted() else {
                 return .unknown
             }
@@ -92,13 +92,8 @@ struct ActiveWindowContext {
                   CFEqual(field, focused), !Task.isCancelled, ContinuousClock.now < deadline else { return .unknown }
             return subrole == kAXSecureTextFieldSubrole ? .secure : .notSecure
         }
-        return await withTaskCancellationHandler {
-            let state = await probe.value
-            guard !Task.isCancelled, ContinuousClock.now < deadline else { return .unknown }
-            return state
-        } onCancel: {
-            probe.cancel()
-        }
+        guard !Task.isCancelled, ContinuousClock.now < deadline else { return .unknown }
+        return result
     }
 
     private static func attribute(_ name: String, of element: AXUIElement, deadline: ContinuousClock.Instant) -> CFTypeRef? {

@@ -7,6 +7,7 @@ public enum PolishError: Error, LocalizedError {
     case httpError(statusCode: Int, body: String)
     case serviceError(String)
     case incompleteResponse
+    case responseTooLarge
     case contextLeak
     case emptyResponse
 
@@ -24,6 +25,8 @@ public enum PolishError: Error, LocalizedError {
             return "LLM 接口报错：\(summary)"
         case .incompleteResponse:
             return "LLM 处理结果被截断或拦截"
+        case .responseTooLarge:
+            return "LLM 响应体或流式响应单行超过大小限制，已停止读取"
         case .contextLeak:
             return "检测到疑似上下文重复，已丢弃模型输出"
         case .emptyResponse:
@@ -423,16 +426,21 @@ package protocol LLMHTTPTransport: Sendable {
     func stream(for request: URLRequest) async throws -> LLMHTTPStream
 }
 
-private struct URLSessionLLMTransport: LLMHTTPTransport {
-    private static let sharedSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
+package struct URLSessionLLMTransport: LLMHTTPTransport {
+    private static let sharedSession = URLSession(configuration: sessionConfiguration())
+
+    package static func sessionConfiguration() -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 300
         cfg.httpMaximumConnectionsPerHost = 6
-        return URLSession(configuration: cfg)
-    }()
+        return cfg
+    }
 
-    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+    package func stream(for request: URLRequest) async throws -> LLMHTTPStream {
         let (bytes, response) = try await Self.sharedSession.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
             bytes.task.cancel()
@@ -483,14 +491,19 @@ private struct URLSessionLLMTransport: LLMHTTPTransport {
 package struct SSELineBuffer {
     private var pending: [UInt8] = []
 
-    package init() {}
+    private let maxLineBytes: Int
 
-    package mutating func append(_ chunk: Data) -> [String] {
+    package init(maxLineBytes: Int = 1 << 20) {
+        self.maxLineBytes = maxLineBytes
+    }
+
+    package mutating func append(_ chunk: Data) throws -> [String] {
         var lines: [String] = []
         for byte in chunk {
             if byte == 0x0A {
                 lines.append(takeLine())
             } else {
+                guard pending.count < maxLineBytes else { throw PolishError.responseTooLarge }
                 pending.append(byte)
             }
         }
@@ -684,12 +697,19 @@ public final class OpenAICompatiblePolisher: Sendable {
     private let transport: any LLMHTTPTransport
 
     private let strictErrorRedaction: Bool
+    private let maxResponseBytes: Int
+    private let maxSSELineBytes: Int
 
     public convenience init(config: LLMConfig, vocab: Vocab) {
         self.init(config: config, vocab: vocab, transport: nil)
     }
 
-    package init(config: LLMConfig, vocab: Vocab, transport: (any LLMHTTPTransport)?, strictErrorRedaction: Bool = false) {
+    package init(
+        config: LLMConfig, vocab: Vocab, transport: (any LLMHTTPTransport)?, strictErrorRedaction: Bool = false,
+        maxResponseBytes: Int = 4 << 20, maxSSELineBytes: Int = 1 << 20
+    ) {
+        self.maxResponseBytes = max(0, maxResponseBytes)
+        self.maxSSELineBytes = maxSSELineBytes
         self.config = config
         self.vocab = vocab
         self.transport = transport ?? URLSessionLLMTransport()
@@ -924,6 +944,7 @@ public final class OpenAICompatiblePolisher: Sendable {
             var errorBody = Data()
             for try await data in response.chunks {
                 try Task.checkCancellation()
+                guard data.count <= maxResponseBytes - errorBody.count else { throw PolishError.responseTooLarge }
                 errorBody.append(data.prefix(4096 - errorBody.count))
                 if errorBody.count == 4096 { break }
             }
@@ -947,6 +968,7 @@ public final class OpenAICompatiblePolisher: Sendable {
             var fullData = Data()
             for try await data in response.chunks {
                 try Task.checkCancellation()
+                guard data.count <= maxResponseBytes - fullData.count else { throw PolishError.responseTooLarge }
                 fullData.append(data)
             }
             if let first = try SSEChunkParser.firstChoice(in: fullData),
@@ -971,10 +993,13 @@ public final class OpenAICompatiblePolisher: Sendable {
         _ chunks: AsyncThrowingStream<Data, Error>,
         onDelta: (String) async -> Void
     ) async throws {
-        var buffer = SSELineBuffer()
+        var buffer = SSELineBuffer(maxLineBytes: maxSSELineBytes)
+        var remaining = maxResponseBytes
         for try await data in chunks {
             try Task.checkCancellation()
-            for line in buffer.append(data) {
+            guard data.count <= remaining else { throw PolishError.responseTooLarge }
+            remaining -= data.count
+            for line in try buffer.append(data) {
                 try Task.checkCancellation()
                 switch try SSEChunkParser.parse(line) {
                 case .delta(let piece): await onDelta(piece)
