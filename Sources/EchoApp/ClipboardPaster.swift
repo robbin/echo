@@ -74,7 +74,8 @@ enum ClipboardPaster {
             expectedPID: expectedPID,
             frontmostPID: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
             write: {
-                let cleared = pb.clearContents()
+                // Keep transient text off Universal Clipboard; ordinary copies use the default scope.
+                let cleared = pb.prepareForNewContents(with: .currentHostOnly)
                 guard pb.writeObjects([transientItem]) else {
                     if pb.changeCount == cleared { restore(original, to: pb) }
                     return false
@@ -115,7 +116,8 @@ enum ClipboardPaster {
     }
 
     private static func restore(_ saved: Snapshot, to pb: NSPasteboard) {
-        pb.clearContents()
+        // Clear locally even when the snapshot is empty so no transient text remains.
+        pb.prepareForNewContents(with: .currentHostOnly)
         guard !saved.isEmpty else { return }
         var restoredItems: [NSPasteboardItem] = []
         for entry in saved {
