@@ -108,6 +108,7 @@ package enum AutoStopOutcome: Sendable {
 package enum ToastSource {
     case session
     case menu
+    case clipboardRestore
 }
 
 package enum OverlayMode: Equatable {
@@ -119,7 +120,8 @@ package enum OverlayMode: Equatable {
     package func allowsToast(from source: ToastSource) -> Bool {
         switch self {
         case .recording, .polishing: return source == .session
-        case .hidden, .toast: return true
+        case .toast: return source != .clipboardRestore
+        case .hidden: return true
         }
     }
 }

@@ -545,9 +545,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func output(_ completion: PipelineCompletion, session: ActiveSession, reason: StopReason) {
-        let fallback = completion.usedRawFallback ? "润色失败，已回退 ASR 原文" : nil
-        let warnings = [fallback, completion.entry.asrWarning].compactMap { $0 }
-        let warning = warnings.isEmpty ? nil : warnings.joined(separator: "。")
+        let warning = PasteOutcome.warning(usedRawFallback: completion.usedRawFallback,
+                                           asrWarning: completion.entry.asrWarning)
         if let warning { lastErrorText = warning }
 
         if session.sleptDuringPolishing {
@@ -585,14 +584,19 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let copyNotice: String
         if let targetPID, let currentPID, currentPID == targetPID {
             outcome = ClipboardPaster.paste(completion.textToOutput, expectedPID: targetPID,
-                                            restoreDelayMs: config.pasteRestoreDelayMs)
+                                            restoreDelayMs: config.pasteRestoreDelayMs) { [weak self] in
+                guard let self, self.activeSession == nil, self.state == .idle else { return }
+                self.overlay.showToast("未能恢复原剪贴板，请检查剪贴板内容", isError: true,
+                                       duration: 4, source: .clipboardRestore)
+            }
             copyNotice = "前台应用已变化或无法确认，已复制（Cmd+V 粘贴）"
         } else {
             let reason = targetPID == nil || currentPID == nil ? "无法确认前台应用" : "已切换应用"
             copyNotice = "\(reason)，已复制（Cmd+V 粘贴）"
-            outcome = ClipboardPaster.copyToClipboard(completion.textToOutput) ? .copiedDueToAppSwitch : .pasteFailed
+            outcome = ClipboardPaster.copyToClipboard(completion.textToOutput)
+                ? .copiedDueToAppSwitch : .notPasted(.writeFailed)
         }
-        session.log(outcome == .pasteFailed ? .failed : (completion.usedRawFallback ? .fallback : .ok))
+        session.log(outcome.logStatus(usedRawFallback: completion.usedRawFallback))
         switch outcome {
         case .pasted:
             if let warning {
@@ -600,8 +604,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 overlay.hide()
             }
-        case .pasteFailed:
-            showPasteFailure(warning: warning)
+        case .notPasted(let issue):
+            showPasteFailure(issue, warning: warning)
         case .copiedDueToAppSwitch:
             showCopyNotice(copyNotice, warning: warning)
         case .copiedOnlyNeedsAccessibility:
@@ -623,8 +627,9 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showCopyNotice(message, warning: warning, source: source)
     }
 
-    private func showPasteFailure(warning: String? = nil, source: ToastSource = .session) {
-        let message = (warning.map { "\($0)。" } ?? "") + "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
+    private func showPasteFailure(_ issue: PasteIssue = .writeFailed, warning: String? = nil,
+                                  source: ToastSource = .session) {
+        let message = issue.message(warning: warning)
         lastErrorText = message
         overlay.showToast(message, isError: true, duration: 3.5, source: source)
         updateStatusBarAppearance()
