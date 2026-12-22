@@ -368,7 +368,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let id = UUID()
-        let pipe = RecordingPipeline(config: config, historyStore: historyStore, onLiveText: { [weak self] text in
+        let latency = RecordingLatency()
+        let pipe = RecordingPipeline(config: config, historyStore: historyStore, liveLatency: latency, onLiveText: { [weak self] text in
             Task { @MainActor in
                 guard let self, self.activeSession?.id == id, case .recording = self.state else { return }
                 self.overlay.model.livePreview = text
@@ -377,7 +378,7 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let session = ActiveSession(id: id, pipeline: pipe, outputMode: outputMode)
         let silenceSeconds = config.silenceAutoStopSeconds
         session.initialClipboardChangeCount = ClipboardPaster.changeCount()
-        session.latency = RecordingLatency()
+        session.latency = latency
         beginSession(session, state: .starting)
         let front = ActiveWindowContext.currentFrontApp()
 
