@@ -24,6 +24,15 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 离线测试通过 `package` 级构造器替换 HTTP 流、WebSocket、ASR 会话与润色闭包，可单独指定录音目录，不改变 App 和 CLI 的公开调用方式。HTTP 流按字节切行，完整行才解码 UTF-8，收到 `[DONE]` 后停止读取。
 
+### 代码分层与并发边界
+
+`Package.swift` 为 `EchoCore`、`EchoApp`、`EchoCLI` 和 `EchoTests` 四个 target 显式设置 `.swiftLanguageMode(.v6)`，均使用 Swift 6 语言模式。`EchoCore` 仅依赖 Foundation，同步共享状态由 `Locked<Value>` 封装，锁内不跨异步等待。生产代码只有该锁和继承 `NSObject` 的 `WebSocketTaskObserver` 使用 `@unchecked Sendable`。
+
+- App：`EchoAppDelegate.swift` 管理生命周期、配置和状态栏，`EchoAppDelegate+Session.swift` 负责热键、采集、输出与取消，`EchoAppDelegate+Menu.swift` 负责菜单及动作。三者共用主执行器上的会话状态。后台 AX 采样后将窗口引用一次性移交主执行器，跨会话比较不离开主执行器。
+- ASR：`RealtimeASRProtocol.swift` 解析事件并累积转写，`RealtimeASRDiagnostics.swift` 定义传输接口、观测快照与结果，`DashScopeRealtimeASR.swift` 持有 WebSocket 实现和连接状态机。
+- LLM：`TranscriptChunker.swift` 切分原文并定义拼接规则，`PromptBuilder.swift` 组装提示词，`LLMStreamParser.swift` 定义流接口、解析 SSE/JSON 并适配推理参数。`Polisher.swift` 负责 HTTP 传输、请求编排、结果校验与进度。
+- 会话与存储：`RecordingPipeline` 协调 ASR、WAV 和整理，`HistoryStore` 负责历史提交和配额。`OutputMuteStateMachine`、`MenuConfigToggle` 和 `raceWithTimeout` 提供可离线验证的策略，CoreAudio、菜单与 AX 调用留在 App。
+
 ### App 会话与采集顺序
 
 - 主线程沿用 `idle → starting → recording → polishing → idle`，`polishing` 同时承载整理、直译和历史操作。主热键组读取进程内的 `defaultOutputMode`（启动时为 `.polish`，只允许空闲时切换，不写配置）；翻译热键组固定选 `.translateToEnglish`。录音中再次按键只停录，不改变输出模式。启动和处理时忽略新的录音热键按下事件；启动期间长按发起键后松手可取消启动。
@@ -35,8 +44,12 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - `EchoCore.WindowSnapshot` 将可发送的应用基础名与不可序列化的会话标识分开。两端的窗口 UUID、有效 PID、bundle 标识、应用名和去除首尾空白的完整标题必须存在且一致。空白、仅为应用名、含控制字符或超过 1024 UTF-8 字节的标题不参与匹配，不截断比较。任一条件不满足或缺少快照时，首次落盘即设 `disableRecentHistory: true`，不按显示名回退。快照比较和跨进程合并保留已落盘的禁用决定。
 - `OverlayMode` 区分菜单和会话提示。显示声波或整理进度时，历史复制仍写剪贴板，菜单提示不改变浮窗模式或自动隐藏计时；当前会话的完成、取消及错误提示仍可显示。
 - 每次录音独占引擎、转换器与 `AudioLevelBridge`。输入节点输出为 1～8 声道 Float32 时，先连接 `AVAudioSinkNode`，复核输出格式后用 `format: nil` 安装录音 tap。双路启动抛错时完整停止失败实例，清空桥接，用新引擎和新音频流重试一次纯 `installTap`。其他格式直接走纯 tap。
-- tap 在锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
-- 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。静音仅恢复 Echo 改动的通道；失败通道再试一次，仍失败时保留状态并提示。
+- `CaptureSession` 在主执行器管理引擎和监听器。tap 回调只同步借用输入缓冲区，在 `OSAllocatedUnfairLock<TapState>` 锁内转换为 16 kHz 单声道 Int16 PCM、按序投递 3200 B 分片，锁外计算短窗电平。停录先移除通知监听，锁外移除 tap、停止引擎并卸载 sink，再在锁内以 `.endOfStream` 排空尾帧并结束流，最后重置引擎。单个消费任务按序写入管线，完成后才收尾识别。取消收尾时，只有收到 `rawSaved` 才提示原文已保存。
+- 仅监听本次引擎的配置变化。在主线程确认引擎异常停止或遇到转换错误时保留 WAV，已有原文随告警写入历史，跳过润色与自动粘贴。正常退出时同步停采，最多等待 2 秒让本地分片写入，再回写已写入部分的 WAV 头，不等待网络。
+- `AudioMuteController` 管理延迟静音及 CoreAudio 访问，`OutputMuteStateMachine` 仅记录原先未静音且 CoreAudio 已接受 Echo 静音写入的通道。优先使用主通道；不可设时按输出流配置累计声道数，最多探测 64 个通道，未知时回退 1、2，仅对可设通道发起静音。
+- `deviceAvailability` 读取 `kAudioDevicePropertyDeviceIsAlive`。成功且非零为在线；成功但为零、`kAudioHardwareBadObjectError` 或 `kAudioHardwareBadDeviceError` 为离线；其他查询错误为未知。确认离线才放弃该设备的恢复记录。
+- 静音写入可能异步生效。恢复时只要设备在线或状态未知，就直接对每个已记录通道写入解除静音，不按静音读数或可设性筛选。最多两轮，仅移除写入成功的通道；仍有失败且设备未确认离线，保留失败通道并提示。
+- 下次录音前，若默认输出已切换，尝试释放旧设备剩余通道一次，随后清除旧记录，独立处理新设备。若默认设备未变，仅在确认在线且读到某通道已解除静音时移除该通道的旧记录，允许本次重新静音。状态未知、读数不可用或仍静音时保留记录。
 
 ### 静默自动结束与休眠保护
 
@@ -53,11 +66,11 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 ### 录音电平与浮窗刷新
 
-- sink 只供显示。实时回调逐声道计算线性峰值和均方值，取最强声道，避免空闲声道稀释音量。回调不分配堆内存、不调度任务、不做对数运算；以 `os_unfair_lock_trylock` 写入独立槽，抢锁失败只丢本次显示采样。tap 按 320 样本（20 ms）统计峰值、末窗、最大纯 RMS 和活跃窗数，另槽尝试加锁写入，冲突时仅丢弃显示采样。两路均不改变静默判断、WAV 或 ASR 数据。
+- sink 只供显示。实时回调逐声道计算线性峰值和均方值，取最强声道，避免空闲声道稀释音量。回调不分配堆内存、不调度任务、不做对数运算；以 `OSAllocatedUnfairLock.withLockIfAvailable` 写入独立槽，抢锁失败只丢本次显示采样。tap 按 320 样本（20 ms）统计峰值、末窗、最大纯 RMS 和活跃窗数，另槽尝试加锁写入，冲突时仅丢弃显示采样。两路均不改变静默判断、WAV 或 ASR 数据。
 - `MeterSourceSelector` 优先显示 sink，帧间保持 45 ms，之后自然回落，超过 250 ms 无新样本才切回 tap。tap 首帧取峰值，之后取末窗，180 ms 过期；切源不重放已消费的峰值。显示幅度取 RMS 和 0.55 倍峰值的较大者，在 −52 至 −10 dBFS 间归一化后取 0.82 次幂。
 - `WaveformMeter` 跟踪底噪和会话峰值，按帧间隔做指数平滑，视觉步长最多 100 ms。柱高起音／回落时间常数为 12／130 ms，红点光晕为 15／140 ms。15 柱共用当前包络，按中心距离对称加权，不缓存外圈历史帧。
 - 胶囊提示只使用静默策略的结果，不使用显示帧的语音判断。`RecordingReminder` 优先级为音频或静音恢复告警、静默倒计时、首次未检测到声音、普通录音。倒计时无提示音，保留 EN、时长与取消按钮。
-- 录音时主线程通过面板内容视图的 `CADisplayLink` 在主运行循环 `.common` 模式逐帧取样，无法创建时用 60 Hz 计时器。只有快照变化才通知独立的 `Canvas` 子视图，绘制不推进状态、不叠加隐式动画。提醒仅在优先级或内容变化时通知胶囊。进入整理、显示会话提示、隐藏或退出时立即停帧、清空提醒并解绑会话，被拦截的菜单提示不影响录音。
+- 录音时主线程通过面板内容视图的 `CADisplayLink` 在主运行循环 `.common` 模式逐帧取样，无法创建时用 60 Hz 计时器。只有快照变化才通知独立的 `Canvas` 子视图，绘制不推进状态、不叠加隐式动画。提醒仅在优先级或内容变化时通知胶囊。进入整理、显示会话提示、隐藏或退出时立即停帧、清空提醒并解绑会话，被拦截的菜单提示不影响录音。若控制器已释放，帧代理在下一次回调主动注销驱动。
 
 ### 热键与剪贴板
 
@@ -67,7 +80,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - `InstallEventHandler` 同时订阅 `kEventHotKeyPressed` 和 `kEventHotKeyReleased`。录音键使用从 1 递增的奇数 ID，临时 `Esc` 使用从 2 递增的偶数 ID，均不回绕复用。回调校验签名和 ID，捕获物理组合和代次。主队列执行前复核事件处理器、槽位 ID 和代次，丢弃过期事件。
 - 空闲时按下热键，先重载配置并应用注册计划，再用 `resolveHotkeyOutputMode` 对照 `active` 解析角色。交换后第一次按键即使用新角色，已移除的组合不再触发。会话期间不换槽；其他按下和释放事件也只接受仍生效的组合。空闲时打开菜单或结束会话，若配置有变或仍有热键提示，重新加载并尝试注册。
 - 按下和释放均用 `GetEventTime(eventRef)` 读取事件发生时距开机的秒数，四舍五入到纳秒。只有负值、非有限值或转换溢出时才回退到 `DispatchTime.now().uptimeNanoseconds`。`HotkeyGestureMachine` 用事件时间差判定手势，避免启动采集阻塞主线程时将迟到的短按释放误判为长按。
-- `hybrid` 模式下，空闲时按下即开始并记住发起键，不等待阈值。松开发起键时，若按住不足 400 ms，只清除追踪；若已满 400 ms，`recording` 返回 `.stop`，`starting` 返回 `.cancelStart`。录音中再次按任一录音热键即停，忽略其后续释放。非发起键释放和时间倒退不触发动作。`toggle` 只响应按下，切入时清空追踪但保留单调时间。仅在空闲时同步手势模式，录音中切换静音重读配置不会打断长按。起录检查失败时调用 `reset()`。会话结束时用 `reset(at: DispatchTime.now().uptimeNanoseconds)` 清除按住追踪并保留 Carbon 同源的时间边界，拒绝不晚于结束时间的按下事件，不混用采集的 `CLOCK_UPTIME_RAW`。
+- `hybrid` 模式下，空闲时按下即开始并记住发起键，不等待阈值。松开发起键时，若按住不足 400 ms，只清除追踪；若已满 400 ms，`recording` 返回 `.stop`，`starting` 返回 `.cancelStart`。录音中再次按任一录音热键即停，忽略其后续释放。非发起键释放和时间倒退不触发动作。`toggle` 只响应按下，切入时清空追踪但保留单调时间。仅在空闲时同步手势模式，录音中切换静音不会打断长按。起录检查失败时调用 `reset()`。会话结束时用 `reset(at: DispatchTime.now().uptimeNanoseconds)` 清除按住追踪并保留 Carbon 同源的时间边界，拒绝不晚于结束时间的按下事件，不混用采集的 `CLOCK_UPTIME_RAW`。
 - `HotkeyPresentation` 对照校验结果和实际注册分组。部分组合被占用或冲突、同组仍有可用目标键时只在菜单提示。配置解析或按键校验错误、启用的整组没有可用目标键、关闭翻译后仍有旧键未注销时为硬告警。空闲时，状态栏仅在 `hotkeyPresentation.showsWarningIcon || lastErrorText != nil` 时显示警告图标。
 - 菜单顶部按行列出状态与模式、录音热键、英文直译热键和麦克风，组内用 ` / ` 分隔，提示另起一行。起停动作不重复列键。会话开始时临时注册 `Esc`，只响应按下，投递时复核注册 ID 和会话身份，结束时注销。注册失败不阻止录音，菜单和胶囊仅在注册成功时显示 `Esc`。
 - 中文整理回退时，粘贴、仅复制、无辅助功能权限、剪贴板失败及识别告警分支都保留回退提示。翻译失败不调用剪贴板。
@@ -75,7 +88,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 #### 自动粘贴前的密码框保护
 
 - 手动停录的原文和处理结果落盘后，`polishingTask` 在 `defer { endSession(session) }` 范围内等待 `output`。先排除处理期间休眠、静默自动结束、停录与当前前台 PID 无法确认或不一致、无辅助功能权限的情况。这些分支沿用原有留历史或普通复制规则，不探测密码框。中文整理、英文直译、仅 ASR 及中文原文回退只要走自动粘贴，都在输出前探测一次；不影响录音、识别、整理或历史保存。
-- 探测独立于起停时的窗口匹配。`EchoApp` 在启动 `Task.detached(priority: .userInitiated)` 前用 `ContinuousClock.now + .milliseconds(50)` 设定整体截止时间。每次读属性前，对本次读取的应用或控件 AX 对象调用 `AXUIElementSetMessagingTimeout`，只给剩余预算。通过应用的 `kAXFocusedUIElementAttribute` 取焦点控件，只读该控件的 `kAXSubroleAttribute`，再取焦点用 `CFEqual` 确认未变。后台结束及回到主线程均检查取消与截止时间；`withTaskCancellationHandler` 将外层取消立即传给探测任务。
+- 探测独立于起停时的窗口匹配。`EchoApp` 在启动 `Task.detached(priority: .userInitiated)` 前用 `ContinuousClock.now + .milliseconds(50)` 设定整体截止时间。每次读属性前，对本次读取的应用或控件 AX 对象调用 `AXUIElementSetMessagingTimeout`，只给剩余预算。通过应用的 `kAXFocusedUIElementAttribute` 取焦点控件，只读该控件的 `kAXSubroleAttribute`，再取焦点用 `CFEqual` 确认未变。`raceWithTimeout` 用锁保证探测结果、单调时钟定时器与外层取消只能恢复同一个 continuation 一次。超时或取消返回 `.unknown` 并取消探测，不等待阻塞中的 AX 调用；后台结束及回到主线程均检查取消与截止时间。
 - 仅子角色明确等于 `kAXSecureTextFieldSubrole` 时返回 `.secure`。其他有效子角色为 `.notSecure`；权限缺失、超时、取消、AX 树或属性缺失、不支持、读取出错或焦点变化均为 `.unknown`。不调用 `IsSecureEventInputEnabled()`，不按终端应用名设例外，不设置第三方应用的 `AXManualAccessibility`。不读取控件正文、选区、占位符或其他内容，AX 对象只留在 App 侧。
 - 主线程依次复核：会话 ID 仍匹配且任务未取消（否则直接返回，不输出、不重复记日志）→ 未锁存休眠（否则仅留历史）→ 前台 PID 仍与停录目标相同（否则普通复制，不报告密码框）。通过后，`.secure` 返回 `.notPasted(.secureInput)`，不读取、清空或写入剪贴板，不注销待恢复状态，不发 Cmd+V；`.notSecure` 和 `.unknown` 进入同步 `ClipboardPaster.paste`，保留原权限、PID 和所有权检查，`PasteGuard.commit` 内无异步等待。未暴露安全子角色的密码框无法可靠拦截。
 - 命中时提示「当前为密码输入框，未粘贴，结果已保存至最近记录」。按保护性跳过处理，不新增菜单栏警告；仅伴随回退或 ASR 告警时以警告样式拼接展示。`latency.log` 记 `ok` 或 `fallback`，等待时间计入 `total`，不新增字段，不记录控件信息、子角色或命中状态。
@@ -132,8 +145,8 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 管线先写本地 WAV，再将音频交给独立发送任务。发送缓冲最多容纳 100 个分片，溢出只影响转写，丢弃字节数计入告警。停录先关闭 WAV，再等待发送任务和 ASR 收尾。
 - 无法解析、缺少事件类型或关键转写字段错误的报文记为协议异常，保留已有临时文本，未知扩展事件忽略。空白 `completed` 将已有 partial 和 stash 收入句段。统计 `input_audio_buffer.speech_started` 和有效 `completed` 事件，不改变分句。
 - 仅采集正常、未发生重连、合法确认结束、无协议或传输故障、无丢片且 WAV 正常关闭的空转写可按静音删除。重连后最终转写为空时，一律写入 `asr_failed` 并保留 `pending/` 中的 WAV。`speech_started` 跨连接累计，仅用于诊断，不参与静音判定。首次成功发出 PCM 前重连且完整补发，有原文可正常完成。发出过 PCM 后重连始终有告警。未发队列与两层缓冲溢出合计为未送达字节数。识别失败且无原文时写入 `asr_failed`，可在最近记录中定位录音；已有原文但转写可能不完整时，`asrWarning` 随历史保留，润色成功也不清除。
-- App 只持有一个 `HistoryStore`。`transactionLock` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
-- `snapshotLock` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
+- App 只持有一个 `HistoryStore`。`Locked<Transaction>` 串行化进程内写事务，兄弟文件 `entries.jsonl.lock`（`0600`）上的独占 `flock` 协调跨进程写入。两者覆盖重读合并、录音移动与回滚、同目录私有临时文件同步和原子替换、配额清理，不跨网络请求。保存失败不发布拟写入的快照、不执行清理。
+- `Locked<Snapshot>` 仅保护内存中的已发布数组和保留参数。写者取得文件锁后短暂读取配置和快照，落盘成功后再发布；拒绝过期更新时同步已读到的磁盘状态。读者不拿事务锁，`recent()` 和 `recentPage(limit:)` 不等待文件锁或磁盘 I/O。分页从同一快照返回前 N 条和受 `historyLimit` 限制的总数，非正页长只返回总数。菜单只请求 20 条。
 - 所有新 WAV 先写入 `recordings/pending/`（`0700`）。在途、异常退出、未写入历史、`raw_saved` / `asr_failed` / `polish_failed` 或存在 `asrWarning` / `audioWarning` 的录音留在此处，即使历史条目被挤出也不清理。仅 `completed` 且无告警时，以不覆盖已有文件的原子重命名将 WAV 移到顶层，更新路径后提交历史。若更新后不再是无告警的完成记录（例如短句透传后手动重试失败），在同一写事务中把仍存在的顶层 WAV 移回 `pending/` 并更新 `audioPath`。两个方向都使用 `renamex_np` 和 `RENAME_EXCL`，目标冲突则中止提交。历史落盘失败时回滚移动；若中途退出或回滚失败，下次写入先按 `pending/.promoting` 和磁盘历史恢复：仅当无告警的完成记录仍指向顶层时恢复到顶层，否则保护在 `pending/`。只对顶层普通 WAV 执行配额（默认 1000 条）。
 - 所有新记录（包括 `asr_failed` 和关闭 LLM 的录音）写 `activeAppIsBaseName: true`。`activeApp` 只取停录时可确认的应用基础名，缺失为 `nil`。来源标记参与快照比较。旧行未标记，可能是应用名、组合标签或纯标题；不批量迁移，不猜测或提升其可信度。重试和临时翻译只传 `trustedAppName`，旧行省略场景，两种操作均不读取最近历史。
 - 首次保存即写入 `outputMode`（`polish` 或 `translate_to_english`）。旧行缺省按中文处理；未知字符串原样保存并纳入快照，不作中文上文，也不允许按已知模式重试覆盖。两种模式都将最终稿写入 `polishedText`。英文模式禁止跳过、空译文和原文回退：失败写入 `polish_failed` 与错误信息，录音留在 `pending/`；采集中断有原文时保留带告警的 `raw_saved`，跳过翻译且不输出。
@@ -145,6 +158,9 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 `EchoConfig`、`ASRConfig`、`LLMConfig` 和 `HotkeyConfig` 逐字段解码，类型错误仍报错。
 
+- 数值配置超出范围时拒绝解码，错误包含字段路径。ASR 按[百炼实时识别协议](https://www.alibabacloud.com/help/en/model-studio/qwen-asr-realtime-client-events)校验：`vadThreshold` 为 `-1.0...1.0` 的有限数，`vadSilenceMs` 为 `200...6000` 的整数毫秒。LLM：`temperature` 为 0～2，`timeoutSeconds` 大于 0 且不超过 3600，这些浮点值须有限；`minCharsToPolish` 为 0～10000，`chunkPolishThresholdChars` 为 0～1000000，`chunkTargetChars` 为 1～100000，`maxConcurrentChunks` 为 1～32。顶层 `historyLimit` 为 1～100000，`keepAudioRecordings` 为 0～100000，`pasteRestoreDelayMs` 为 0～60000。
+- `chunkPolishThresholdChars` 为 0 时不分块。`chunkTargetChars` 解码接受 1～100000，分块计算使用至少 200 字的目标。`pasteRestoreDelayMs` 为 0～60000，实际调度至少 80 ms。
+- `MenuConfigToggle` 空闲时重载配置并修改副本，保存成功才应用切换并刷新配置时间。忙碌时只允许切换静音：读取磁盘最新配置，按当前菜单状态翻转该项并保存；只更新会话内的静音字段，不推进已应用的配置时间，回到空闲再重载其他改动。读取失败不覆盖文件，保存失败不改变开关或系统静音。
 - `silenceAutoStopSeconds` 为顶层整数秒，新装、缺省或 `null` 为 `60`，`0` 关闭，启用范围 `20...600`。越界及类型错误拒绝加载；配置文件入口另校验数字表示，拒绝 `20.0` 等可被 `JSONDecoder` 接受为整数的浮点写法。切换静音或热键模式重存时保留此字段，新值从下次录音生效。与百炼 `server_vad` 切句互不影响。
 - `hotkeyMode` 新装、缺省或 `null` 时为 `"hybrid"`，另一个合法值为 `"toggle"`。空闲时可勾选或取消「长按热键松手即停（短按仍为开关）」。切换前重读配置，保存成功后才更新内存配置、手势模式与 `appliedConfigDate`；保存失败则保留原模式并提示。
 - `hotkey` 缺省或 `null` 时为 `Option+Space` / `Option+E`，显式 `[]` 保留并交由校验报错。`translateHotkey` 缺省时为 `Option+Shift+Space` / `Option+Shift+E`，`null` 或 `[]` 表示关闭。
@@ -169,7 +185,7 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 
 ### 个人词表
 
-默认词表随 `ECHO_CONFIG_DIR` 切换，兼容空 `vocabPath` 和旧默认值 `~/.config/echo/vocab.txt`，其他显式路径保留。加载默认配置时将配置、历史、录音目录权限设为 `0700`；加载自定义配置文件只确保其父目录存在。配置原子写入后校验权限为 `0600`。App 通过 `Vocab.ensureStarterFile` 以 `O_EXCL | O_NOFOLLOW` 独占创建初始词表，写入前设为 `0600`，不覆盖已有文件。
+默认词表随 `ECHO_CONFIG_DIR` 切换，兼容空 `vocabPath` 和旧默认值 `~/.config/echo/vocab.txt`，其他显式路径保留。加载默认配置时将配置、历史、录音目录权限设为 `0700`；加载自定义配置文件只确保其父目录存在。配置在同目录独占创建隐藏临时文件，以 `fchmod` 设为 `0600` 并用 `fstat` 验证后才写入、同步、关闭，最后用 `rename` 原子替换。App 通过 `Vocab.ensureStarterFile` 以 `O_EXCL | O_NOFOLLOW` 独占创建初始词表，写入前设为 `0600`，不覆盖已有文件。
 
 采用极简纯文本格式，兼容纯词条与 `错词 -> 正确词`（支持 `->`、`=>`、`→`）映射，空行与 `#` 开头忽略：
 
@@ -206,6 +222,8 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 首次命中即丢弃回答，检查取消并在原并发任务内仅重试该块一次。重试移除应用名、最近历史和前段上下文，保留本块原文、词表、模式、推理档位、编号、接缝方向与长文分段提醒。两次都用初次上下文在本地复核；第二次仍命中则抛出 `PolishError.contextLeak`，只给固定提示。重试的 HTTP 错误仍按 `hasPrivateContext = true` 脱敏。重试不新增逻辑块，不改变合并顺序及并发上限。
 - `RecordingPipeline` 沿用现有失败路径：首次录音落 `polish_failed`，保留原文与 `pending/` WAV；仅中文允许按配置回退。手动重试保护已有成功稿，取消不提交迟到结果。`ChunkProgressTracker` 串行发布计数，`previewText` 始终为空。重试使用新响应缓冲并清零该块计数，对外取各块计数之和的历史最大值，避免回退或叠加两次回答；每块只在校验通过后计一次完成。
 
+LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 非 200 响应最多读前 4096 字节做脱敏摘要；中途断流仍保留已收到的状态码，任务取消或 `CancellationError` 则按取消处理。HTTP 200 每次请求的 JSON 或 SSE 响应最多 4 MiB，SSE 按原始字节累计（含注释和思考帧），每行换行符 LF 前最多 1 MiB。总量与单行上限可在包内注入，最小均为 1 字节。超限立即取消流并抛出 `responseTooLarge`，不输出半稿。
+
 `SSEChunkParser` 从 `delta.content` 或兼容的 `message.content` 取正文，按帧拼接，保留跨帧换行。`reasoning`、`reasoning_content` 和 `: keep-alive` 不计入进度或结果；思考帧中的空或 `null` 正文不推进计数，同帧有正文则只取正文。只有思考没有正文时报 `.emptyResponse`。思考期间仍可取消并关闭读取。
 
 收到 `[DONE]` 或正常 EOF 结束读取，包括无末尾换行的最后一帧。SSE 和 JSON 共用校验：遇到非空 `error`、非正常 `choices[0].finish_reason`（只允许 `stop`、空字符串、`null` 或缺省）或中途断流时整次处理失败，不输出半稿。响应内报错只显示已知错误码对应的固定提示，不回显服务端正文。`doctor`、ASR/LLM 无效端点以及上游错误正文中的 `http://`、`https://`、`ws://`、`wss://` 地址统一通过 `ErrorSanitizer.endpointSummary` 去除用户名、密码、查询参数及片段。无法解析时只显示「无效地址」。端点摘要只做凭据脱敏，不递归扫描 URL。HTTP 错误始终保留状态码。`RecordingPipeline` 对录音和历史操作统一启用 `strictErrorRedaction`，不依赖是否发送应用名，防止旧历史省略应用名后仍回显部分原文。安全重试以及含 `activeApp`、`recentHistory` 或 `precedingContext` 的请求也强制严格脱敏：仅将已知 `type` / `code` 映射为本地提示，其余使用固定摘要。其他请求优先提取 JSON 的 `error.type`、`error.code` 和 `error.message`，遇到 `recent_history`、`context`、`transcript` 的起止标签即截断。先完整处理 URL 和凭据，再遮罩口述原文，避免单字符破坏协议头或密钥标记；最后合并空白、限制为 120 字，不回显长篇非结构化正文。
@@ -236,14 +254,15 @@ Option+Space / Option+E（默认输出）或 Option+Shift+Space / Option+Shift+E
 - 留底与展示解耦：历史与顶层普通录音默认配额均为 1000 条，菜单栏下拉仅渲染最新 20 条（总数超过 20 时显示 `最近记录（20 / 总数）`）。当天记录显示 `HH:mm`，跨天显示 `MM-dd HH:mm`，按 `Calendar.current.isDateInToday` 判断。
 - `scripts/build-app.sh` 仅生成当前工作区的 `build/Echo.app`。`scripts/install.sh` 默认测试、打包并安装到 `/Applications/Echo.app`，保留 `--skip-tests`、`--no-launch` 和 `--dest <目录>`。先在目标目录中创建私有临时目录，用 `ditto` 复制并验证签名。按应用包路径匹配正在运行的实例，通过 `NSRunningApplication.terminate()` 请求正常退出，让 App 完成退出清理。最多等约 8 秒，超时或发现目标实例重新启动则中止，不强杀。
 - 退出等待结束后，交换前用 `lstat` 复核目标，拒绝符号链接、非目录或缺少可执行 `Contents/MacOS/Echo` 的旧包。安装使用同卷 `renamex_np`：已有包时以 `RENAME_SWAP` 同时交换新旧包，首次安装以 `RENAME_EXCL` 防止覆盖。交换失败时旧包仍在原位，不降级为先删后拷；退出时清理临时目录。签名与替换成功后才按选项启动应用。
-- 多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
+- 多台 Mac 间可通过 `scripts/sync-config.sh <source-ssh-host>` 单向拉取 `config.json` 与 `vocab.txt`（不覆盖本机 `history/` 与 `recordings/`）。预览与实际拉取均使用 `rsync -c` 做内容校验，`--dry-run` 直接与本地文件比较；实际拉取使用 `umask 077` 和本地 `0700` 暂存目录，不同步远端权限。先检查配置 JSON 语法，拒绝 `NaN`、`Infinity` 和 `-Infinity`，再以 `0600` 逐个原子替换本地文件。覆盖本机 `/Applications/Echo.app`、运行 `scripts/install.sh` / `scripts/sync-config.sh` 或修改远程配置前须取得明确授权。
 
 ## 6. 离线门禁与 CI
 
-- 快速回归使用 `swift run echo-tests`。交付前依次运行 `./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`bash -n scripts/install.sh`、`./scripts/build-app.sh`、`git diff --check`。安装脚本只检查语法，不执行安装。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
+- 快速回归使用 `swift run echo-tests`；`--filter <pattern>` 或 `--filter=<pattern>` 按测试名子串筛选，忽略大小写，`--list` 只列名称。筛选无匹配返回 1，参数错误返回 2。覆盖率脚本始终无参数运行全套测试。
+- 交付前用 `bash -n` 逐个检查 `scripts/install.sh`、`scripts/build-app.sh`、`scripts/test-coverage.sh`、`scripts/sync-config.sh`，不执行安装或同步。再依次运行 `python3 -m unittest Tests/test_architecture.py`、`./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`./scripts/build-app.sh`、`git diff --check`。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
 - 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
 - 热键离线回归覆盖单对象与数组重存、去重和部分冲突、多槽转移和注册失败回退、软硬告警、400 ms 边界、启动取消、乱序释放及模式切换。CLI 检查 `doctor` 的多键展示与冲突诊断。
 - 离线回归覆盖新旧配置与重存、按模式和主机生成请求、固定前缀与词表保序、149/150/151 字边界、半句方向与列表合并、思考流取消及异常、段首泄漏和单块安全重试。CLI 回环检查实际双档请求，评测替身检查 `--translate`、模式与空译稿判定、报告换行和样本隔离。真实模型分档、首字延迟、改写与排版效果需另行联网验收。
 - 离线测试通过替身验证服务协议和失败处理，CLI 单字直译使用本机回环 HTTP 替身，收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。EchoCore 用合成 PCM 与模拟时钟验证短窗统计、双源切换、不同帧率下的起音与回落、语音确认和无声超时，另测菜单与浮窗提示优先级。覆盖率不包含 EchoApp；真实 URLSession 传输、系统热键、麦克风、浮窗刷新与跨应用粘贴仍需真机验证。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
-- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 15 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
+- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 45 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。

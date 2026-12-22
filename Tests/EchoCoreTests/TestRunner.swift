@@ -50,17 +50,59 @@ actor TestGate {
 @main
 final class TestRunner {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("echo-tests-\(UUID())", isDirectory: true)
+    private static let usage = """
+    Usage: echo-tests [--filter <pattern> | --filter=<pattern>] [--list]
+           echo-tests -h | --help
+    Match a case-insensitive substring of the test name. --list prints names without running tests.
+    """
+
+    private var filter: String?
+    private var listOnly = false
+    private var matched = 0
     private var passed = 0
     private var failed = 0
 
+    private init(arguments: [String]) throws {
+        var args = arguments.makeIterator()
+        while let arg = args.next() {
+            switch arg {
+            case "-h", "--help":
+                print(Self.usage)
+                exit(EXIT_SUCCESS)
+            case "--list":
+                listOnly = true
+            case _ where arg == "--filter" || arg.hasPrefix("--filter="):
+                guard filter == nil else { throw TestFailure(description: "--filter may only be specified once") }
+                let value = arg == "--filter" ? args.next() : String(arg.dropFirst("--filter=".count))
+                guard let value, !value.hasPrefix("-"), !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw TestFailure(description: "--filter requires a non-empty pattern")
+                }
+                filter = value
+            default:
+                throw TestFailure(description: "Unknown argument: \(arg)")
+            }
+        }
+    }
+
     static func main() async {
-        let runner = TestRunner()
+        let runner: TestRunner
+        do {
+            runner = try TestRunner(arguments: Array(CommandLine.arguments.dropFirst()))
+        } catch {
+            FileHandle.standardError.write(Data("Error: \(error)\n\(usage)\n".utf8))
+            exit(2)
+        }
         do {
             try await runner.runSuite()
         } catch {
-            fputs("Test setup or cleanup failed: \(error)\n", stderr)
+            FileHandle.standardError.write(Data("Test setup or cleanup failed: \(error)\n".utf8))
             exit(EXIT_FAILURE)
         }
+        if let filter = runner.filter, runner.matched == 0 {
+            FileHandle.standardError.write(Data("No tests matched --filter: \(filter)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+        if runner.listOnly { return }
         print("EchoCore: \(runner.passed) passed, \(runner.failed) failed, \(runner.passed + runner.failed) total")
         if runner.failed > 0 { exit(EXIT_FAILURE) }
     }
@@ -89,6 +131,8 @@ final class TestRunner {
         await clipboardTests()
         await hotkeyTests()
         await audioAndHistoryTests()
+        await outputMuteTests()
+        await asyncTimeoutTests()
         await waveformMeterTests()
         await silenceTests()
         await polisherTests()
@@ -99,13 +143,19 @@ final class TestRunner {
     }
 
     func runTest(_ name: String, _ body: () async throws -> Void) async {
+        if let filter, name.range(of: filter, options: .caseInsensitive) == nil { return }
+        matched += 1
+        if listOnly {
+            print(name)
+            return
+        }
         do {
             try await body()
             passed += 1
             print("PASS \(name)")
         } catch {
             failed += 1
-            fputs("FAIL \(name): \(error)\n", stderr)
+            FileHandle.standardError.write(Data("FAIL \(name): \(error)\n".utf8))
         }
     }
 }

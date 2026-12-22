@@ -32,8 +32,9 @@ enum ClipboardPaster {
     private static let pasteGuard = PasteGuard(SystemClipboard(pb: .general))
 
     static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options)
+        guard prompt else { return AXIsProcessTrusted() }
+        // kAXTrustedCheckOptionPrompt's CFString value; the SDK imports the C global as mutable.
+        return AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
 
     static func openAccessibilitySettings() {

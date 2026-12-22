@@ -1,5 +1,21 @@
 import Foundation
 
+private extension KeyedDecodingContainer {
+    func integer(_ key: Key, default fallback: Int, in range: ClosedRange<Int>) throws -> Int {
+        try number(key, default: fallback, requirement: "\(range) 范围内的整数", valid: range.contains)
+    }
+
+    func number<T: Decodable>(_ key: Key, default fallback: T, requirement: String,
+                              valid: (T) -> Bool) throws -> T {
+        guard let value = try? (decodeIfPresent(T.self, forKey: key) ?? fallback), valid(value) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: key, in: self, debugDescription: "\(key.stringValue) 必须是\(requirement)"
+            )
+        }
+        return value
+    }
+}
+
 public enum OutputMode: String, Codable, Equatable, Sendable {
     case polish = "polish"
     case translateToEnglish = "translate_to_english"
@@ -40,8 +56,11 @@ public struct ASRConfig: Codable, Equatable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
-        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? defaults.vadThreshold
-        vadSilenceMs = try c.decodeIfPresent(Int.self, forKey: .vadSilenceMs) ?? defaults.vadSilenceMs
+        vadThreshold = try c.number(.vadThreshold, default: defaults.vadThreshold,
+                                    requirement: "-1.0...1.0 范围内的有限数值") {
+            $0.isFinite && (-1.0...1.0).contains($0)
+        }
+        vadSilenceMs = try c.integer(.vadSilenceMs, default: defaults.vadSilenceMs, in: 200...6_000)
     }
 
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
@@ -167,12 +186,18 @@ public struct LLMConfig: Codable, Equatable, Sendable {
         self.translateReasoningEffort = ReasoningEffortPolicy.normalize(
             try c.decodeIfPresent(String.self, forKey: .translateReasoningEffort)
         )
-        self.temperature = try c.decodeIfPresent(Double.self, forKey: .temperature) ?? defaults.temperature
-        self.timeoutSeconds = try c.decodeIfPresent(Double.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
-        self.minCharsToPolish = try c.decodeIfPresent(Int.self, forKey: .minCharsToPolish) ?? defaults.minCharsToPolish
-        self.chunkPolishThresholdChars = try c.decodeIfPresent(Int.self, forKey: .chunkPolishThresholdChars) ?? defaults.chunkPolishThresholdChars
-        self.chunkTargetChars = try c.decodeIfPresent(Int.self, forKey: .chunkTargetChars) ?? defaults.chunkTargetChars
-        self.maxConcurrentChunks = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentChunks) ?? defaults.maxConcurrentChunks
+        temperature = try c.number(.temperature, default: defaults.temperature,
+                                   requirement: "0.0...2.0 范围内的有限数值") {
+            $0.isFinite && (0.0...2.0).contains($0)
+        }
+        timeoutSeconds = try c.number(.timeoutSeconds, default: defaults.timeoutSeconds,
+                                      requirement: "(0, 3600] 范围内的有限数值") {
+            $0.isFinite && $0 > 0 && $0 <= 3600
+        }
+        minCharsToPolish = try c.integer(.minCharsToPolish, default: defaults.minCharsToPolish, in: 0...10_000)
+        chunkPolishThresholdChars = try c.integer(.chunkPolishThresholdChars, default: defaults.chunkPolishThresholdChars, in: 0...1_000_000)
+        chunkTargetChars = try c.integer(.chunkTargetChars, default: defaults.chunkTargetChars, in: 1...100_000)
+        maxConcurrentChunks = try c.integer(.maxConcurrentChunks, default: defaults.maxConcurrentChunks, in: 1...32)
     }
 
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
@@ -299,9 +324,9 @@ public struct EchoConfig: Codable, Equatable, Sendable {
             translationKeys = try HotkeyConfig.decodeGroup(from: c.superDecoder(forKey: .translateHotkey), defaults: .translationDefault)
         }
         self.vocabPath = try c.decodeIfPresent(String.self, forKey: .vocabPath) ?? defaults.vocabPath
-        self.historyLimit = try c.decodeIfPresent(Int.self, forKey: .historyLimit) ?? defaults.historyLimit
-        self.keepAudioRecordings = try c.decodeIfPresent(Int.self, forKey: .keepAudioRecordings) ?? defaults.keepAudioRecordings
-        self.pasteRestoreDelayMs = try c.decodeIfPresent(Int.self, forKey: .pasteRestoreDelayMs) ?? defaults.pasteRestoreDelayMs
+        historyLimit = try c.integer(.historyLimit, default: defaults.historyLimit, in: 1...100_000)
+        keepAudioRecordings = try c.integer(.keepAudioRecordings, default: defaults.keepAudioRecordings, in: 0...100_000)
+        pasteRestoreDelayMs = try c.integer(.pasteRestoreDelayMs, default: defaults.pasteRestoreDelayMs, in: 0...60_000)
         self.fallbackToRawOnPolishError = try c.decodeIfPresent(Bool.self, forKey: .fallbackToRawOnPolishError) ?? defaults.fallbackToRawOnPolishError
         self.interactionSounds = try c.decodeIfPresent(Bool.self, forKey: .interactionSounds) ?? defaults.interactionSounds
         self.muteBackgroundAudio = try c.decodeIfPresent(Bool.self, forKey: .muteBackgroundAudio) ?? defaults.muteBackgroundAudio
@@ -443,11 +468,21 @@ public enum ConfigLoader {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(config)
         data.append(0x0A)
-        try data.write(to: url, options: .atomic)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        let attributes = try fm.attributesOfItem(atPath: url.path)
-        guard attributes[.posixPermissions] as? Int == 0o600 else {
+        func posixError() -> POSIXError { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let temp = parent.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixError() }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? fm.removeItem(at: temp) }
+        guard fchmod(fd, 0o600) == 0 else { throw posixError() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw posixError() }
+        guard info.st_mode & 0o7777 == 0o600 else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
         }
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(temp.path, url.path) == 0 else { throw posixError() }
     }
 }

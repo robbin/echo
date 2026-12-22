@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/robbin/echo)](https://github.com/robbin/echo/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-000000.svg)
-![Pure Swift · Zero Dependencies](https://img.shields.io/badge/Swift-6%20%C2%B7%200%20deps-F05138.svg)
+![Swift 6 · Zero Dependencies](https://img.shields.io/badge/Swift-6%20%C2%B7%200%20deps-F05138.svg)
 
 [English](README.md) | 简体中文
 
@@ -35,7 +35,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 ## 系统要求
 
 - macOS 14.0（Sonoma）及以上
-- Apple Command Line Tools（约几百 MB，不需要安装完整 Xcode）
+- 带 Swift 6 工具链的 Apple Command Line Tools，无需安装完整 Xcode。四个 SwiftPM target 均使用 Swift 6 语言模式。
 - 一个阿里云百炼 API Key（用于 `qwen3-asr-flash-realtime` 实时语音识别）
 - 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于中文整理和英文直译；关闭 LLM 后仅可输出 ASR 原文）
 
@@ -92,7 +92,7 @@ git pull && ./scripts/install.sh
 
 ```bash
 mkdir -p -m 700 ~/.config/echo
-cp config.example.json ~/.config/echo/config.json
+cp -n config.example.json ~/.config/echo/config.json
 chmod 600 ~/.config/echo/config.json
 ```
 
@@ -104,7 +104,7 @@ chmod 600 ~/.config/echo/config.json
 
 ```json
 {
-  "asr": { "apiKey": "" },
+  "asr": { "apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY" },
   "llm": { "enabled": false }
 }
 ```
@@ -146,7 +146,7 @@ chmod 600 ~/.config/echo/config.json
 
 默认打包使用临时签名（ad-hoc，`-`）。每次重新编译安装 `Echo.app` 后，macOS 可能会认为应用签名已变，要求重新勾选「麦克风」和「辅助功能」权限。
 
-在钥匙串里创建一张免费的本地自签名证书即可永久固定权限，只需做一次：
+在钥匙串里创建本地自签名证书，后续构建复用同一签名身份，可减少重复授权：
 
 1. 打开系统自带的「钥匙串访问」（Keychain Access）。
 2. 在顶部菜单栏依次点击：「钥匙串访问 -> 证书助理 -> 创建证书…」。
@@ -183,33 +183,39 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ### 常见润色服务端点配置
 
+按需将下列示例中的 `llm` 对象合并到已有配置，保留原有 ASR、热键和其他设置。环境变量须对 Echo 进程可见，从访达启动的应用可能不继承终端的环境变量。
+
 1. Ollama Cloud（默认）
 
 ```json
-"llm": {
-  "enabled": true,
-  "baseUrl": "https://ollama.com/v1",
-  "model": "deepseek-v4.1-flash",
-  "apiKey": "",
-  "apiKeyEnv": "OLLAMA_API_KEY",
-  "disableThinking": false,
-  "reasoningEffort": "low",
-  "translateReasoningEffort": "high"
+{
+  "llm": {
+    "enabled": true,
+    "baseUrl": "https://ollama.com/v1",
+    "model": "deepseek-v4.1-flash",
+    "apiKey": "",
+    "apiKeyEnv": "OLLAMA_API_KEY",
+    "disableThinking": false,
+    "reasoningEffort": "low",
+    "translateReasoningEffort": "high"
+  }
 }
 ```
 
 2. DeepSeek 官网直连
 
 ```json
-"llm": {
-  "enabled": true,
-  "baseUrl": "https://api.deepseek.com",
-  "model": "deepseek-flash",
-  "apiKey": "",
-  "apiKeyEnv": "DEEPSEEK_API_KEY",
-  "disableThinking": false,
-  "reasoningEffort": "low",
-  "translateReasoningEffort": "high"
+{
+  "llm": {
+    "enabled": true,
+    "baseUrl": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "apiKey": "",
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "disableThinking": false,
+    "reasoningEffort": "low",
+    "translateReasoningEffort": "high"
+  }
 }
 ```
 
@@ -218,15 +224,17 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 3. 阿里云百炼同账号润色（只需一个百炼 Key）
 
 ```json
-"llm": {
-  "enabled": true,
-  "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-  "model": "qwen-flash",
-  "apiKey": "",
-  "apiKeyEnv": "DASHSCOPE_API_KEY",
-  "disableThinking": false,
-  "reasoningEffort": "low",
-  "translateReasoningEffort": "high"
+{
+  "llm": {
+    "enabled": true,
+    "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "model": "qwen-flash",
+    "apiKey": "",
+    "apiKeyEnv": "DASHSCOPE_API_KEY",
+    "disableThinking": false,
+    "reasoningEffort": "low",
+    "translateReasoningEffort": "high"
+  }
 }
 ```
 
@@ -238,35 +246,45 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 数字规范化只在中文整理和英文直译阶段进行，不改写 ASR 原文。模型优先用阿拉伯数字表示实际数量和数字串，如「一二三四」写作 `1234`、「零零一二」写作 `0012`。中文整理时，「看一下」「星期一」等保留汉字。关闭 LLM，或原文短于 `llm.minCharsToPolish`（默认 4 字）而跳过中文自动整理时，不做转换。
 
-### 常用配置项说明
+### 配置项与合法范围
+
+下表列出新装默认值。数值越界时 Echo 拒绝加载配置；浮点数须有限，字数、并发数、保留数量、毫秒数和静默停录秒数均为整数。录音期间从菜单切换静音只更新这一项，其他磁盘改动等本次会话结束后生效。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `asr.endpoint` | 百炼 `qwen3-asr-flash-realtime` | 实时语音识别 WebSocket 地址 |
+| `asr` / `llm` | 下列字段组成的对象 | 可只填部分字段。已有文件的推理档位按上文兼容规则处理 |
+| `asr.provider` | `"dashscope-realtime"` | 服务标识，当前客户端使用百炼实时识别协议 |
+| `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime` | WebSocket 地址，须有主机名，不含用户名或密码；支持 `ws` 和 `wss`，远端请用 `wss` |
+| `asr.model` | `"qwen3-asr-flash-realtime"` | 模型名。只修改此字段不会改写端点地址中的模型参数 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
-| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测灵敏度与静默切句时长（毫秒） |
+| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测阈值（`-1.0`～`1.0`，越低越灵敏）与静默切句时长（200～6000 毫秒） |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
+| `llm.baseUrl` | `https://ollama.com/v1` | HTTP(S) 接口根地址，须有主机名，不含用户名、密码、查询参数或片段。Echo 追加 `/chat/completions` |
+| `llm.model` | `"deepseek-v4.1-flash"` | 服务商的模型标识 |
+| `llm.apiKey` / `llm.apiKeyEnv` | `""` / `OLLAMA_API_KEY` | 优先使用非空密钥，否则从指定环境变量读取 |
 | `llm.reasoningEffort` | `"low"` | 新装基础档位，中文直接使用。`"none"` 关闭思考；显式档位优先于旧开关 |
 | `llm.translateReasoningEffort` | `"high"` | 只覆盖英文直译；缺省、`null`、空串或纯空白均继承基础档位 |
 | `llm.disableThinking` | `false` | 旧配置兼容字段。仅基础档位缺省、`null` 或空白时生效：`true` 关闭，`false` 沿用服务商默认；旧文件缺少此字段按 `true` 处理 |
-| `llm.temperature` | `0.1` | 请求开启思考时省略，关闭思考或沿用服务商默认时发送 |
-| `llm.minCharsToPolish` | `4` | 仅限制中文自动整理；手动重试和英文直译不受此限制 |
-| `llm.chunkPolishThresholdChars` | `1800` | 去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
-| `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数与最大并发段数 |
-| `silenceAutoStopSeconds` | `60` | 连续静默后结束录音的秒数，整数 `20`～`600`，`0` 关闭；缺省或 `null` 为 60。与服务端静默切句独立 |
+| `llm.temperature` | `0.1` | 0～2。请求开启思考时省略，关闭思考或沿用服务商默认时发送 |
+| `llm.timeoutSeconds` | `120` | 请求超时秒数，大于 0 且不超过 3600 |
+| `llm.minCharsToPolish` | `4` | 0～10000。仅限制中文自动整理；手动重试和英文直译不受此限制 |
+| `llm.chunkPolishThresholdChars` | `1800` | 0～1000000，0 关闭分块。去掉首尾空白后，原文字数达到该阈值时自动分段并发整理或翻译，优先在段落和句末切分 |
+| `llm.chunkTargetChars` / `llm.maxConcurrentChunks` | `850` / `3` | 长稿分段目标字数（1～100000，实际计算下限 200）与最大并发段数（1～32） |
+| `silenceAutoStopSeconds` | `60` | 连续静默后结束录音的秒数，整数 `20`～`600`，`0` 关闭；缺省或 `null` 为 60，不接受 `20.0` 等浮点写法。与服务端静默切句独立 |
 | `hotkeyMode` | `"hybrid"` | 短按开关，长按满 400 毫秒松手即停；`"toggle"` 仅点按开关 |
 | `hotkey` | `Option+Space` / `Option+E` | 主热键，按默认输出模式录音。接受热键对象数组或旧版单对象，`[]` 无效 |
 | `translateHotkey` | `Option+Shift+Space` / `Option+Shift+E` | 单次英文直译，接受数组或单对象。`null` 或 `[]` 关闭这组热键 |
-| `historyLimit` | `1000` | 本地历史文件最多保留的转写条数（菜单栏下拉只展示最新 20 条） |
-| `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 最多保留份数 |
+| `vocabPath` | `""` | 默认读取配置目录中的 `vocab.txt`。模板显式写出 `~/.config/echo/vocab.txt`，两种写法均跟随 `ECHO_CONFIG_DIR` |
+| `historyLimit` | `1000` | 本地历史保留 1～100000 条（菜单栏下拉只展示最新 20 条） |
+| `keepAudioRecordings` | `1000` | 正常完成的顶层录音 WAV 保留上限，0～100000 份 |
 | `muteBackgroundAudio` | `true` | 录音期间自动静音默认输出设备，结束或取消后恢复原状态（也可在菜单栏一键切换） |
 | `interactionSounds` | `false` | 是否播放开始、结束与取消提示音 |
-| `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（毫秒，最低 80） |
+| `pasteRestoreDelayMs` | `150` | 自动粘贴后延迟恢复原剪贴板的等待时间（0～60000 毫秒，实际最低 80） |
 | `fallbackToRawOnPolishError` | `true` | 仅控制中文整理失败时是否回退输出 ASR 原文，英文直译始终不回退 |
 
 排版与并发分块是两件事。每块原文去掉首尾空白后达到 150 字，Echo 会提醒模型在语义推进、转折或举例处自然分段。单一意思不硬拆，明显换题的短文也可分段。段间空一行，连续列表项只换行一次。
 
-长稿达到并发阈值（默认 1800 字）后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。若服务端报错、截断或拦截任一段，整次整理或翻译按失败处理，不输出半稿。
+长稿达到并发阈值（默认 1800 字）后优先在自然段和句末切分，尽量避开改口和连续列举。超长句先找弱标点或空白，再按长度切分。按原顺序合并时，自然段或句末用空行分隔，连续列表项只换行一次；句中切点不加空行，英文词间按需补空格。每次请求的 JSON 或 SSE 成功响应上限为 4 MiB，SSE 单行上限为 1 MiB。若超限、服务端报错、截断或拦截任一段，整次整理或翻译按失败处理，不输出半稿。
 
 ### 自定义全局快捷键
 
@@ -344,7 +362,7 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 
 录音时，单次建连和发送配置超过 2.5 秒，或一帧音频发送停滞 3 秒，Echo 会尝试重连，按原顺序补发未发送成功的音频。停录后等连接就绪最多 4 秒，整个识别收尾最多 8 秒。服务提前结束会话，或重连后最终转写为空时，录音一律保留在 `recordings/pending/`。
 
-有 ASR 诊断时，日志行尾会追加以下字段。耗时单位为毫秒，`-` 表示未观测到：
+每行先记录时间、状态（`ok`、`fallback`、`failed`、`cancelled`、`no_speech`）和录音时长 `dur`（秒）。`ok` 不代表一定执行了粘贴。有 ASR 诊断时，日志行尾会追加以下字段。耗时单位为毫秒，`-` 表示未观测到：
 
 - `asr_end` 是识别终止原因，`phase` 是结束前的阶段。例如 `ready_timeout` 表示连接未及时就绪，`finish_ack_timeout` 表示未及时收到结束确认。
 - `att` 是连接尝试总数，`open` 是本次 WebSocket 打开耗时，`ready` 是从启动到首次就绪的耗时，括号内 `ack` 表示收到配置确认，`fb` 表示等待确认超时后继续。
@@ -409,25 +427,35 @@ python3 scripts/benchmark-samples.py /path/to/samples --translate --config /path
 
 ### 离线测试、覆盖率门禁与打包
 
-日常开发可用 `swift run echo-tests` 快速回归；未设置 `ECHO_CONFIG_DIR` 时测试执行器自动隔离到临时目录。交付前在仓库根目录依次执行：
+日常开发可用 `swift run echo-tests` 全量回归；未设置 `ECHO_CONFIG_DIR` 时执行器自动隔离到临时目录。`swift run echo-tests --filter <pattern>` 按测试名子串筛选，不区分大小写。加 `--list` 只列名称，`-h` 或 `--help` 显示用法。零匹配退出码为 1，参数错误为 2。
 
 ```bash
+swift run echo-tests --filter mute
+swift run echo-tests --filter=timeout --list
+```
+
+交付前在仓库根目录依次执行：
+
+```bash
+for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
+  bash -n "$script" || exit 1
+done
 python3 -m unittest Tests/test_architecture.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
 python3 -m unittest Tests/test_cli.py
-bash -n scripts/install.sh
 ./scripts/build-app.sh
 git diff --check
 ```
 
 - 覆盖率门禁统计 `Sources/EchoCore/*.swift` 全部核心文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
 - `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
-- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 仅检查安装脚本语法，不执行安装。
+- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
 
 ## 延伸文档
 
+- [CHANGELOG.md](CHANGELOG.md)：各版本变更与未发布改动
 - [docs/philosophy.md](docs/philosophy.md)：Echo 的产品设计哲学、设备分工判断与知识工作者核心场景
 - [docs/echo-vs-typeless.md](docs/echo-vs-typeless.md)：Echo 与 Typeless 的架构、资源占用、隐私与使用方式对比
 - [docs/echo-vs-wechat-doubao.md](docs/echo-vs-wechat-doubao.md)：Echo 与微信输入法、豆包输入法的产品定位、隐私边界与可控性对比

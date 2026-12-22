@@ -42,7 +42,10 @@ jobs:
           fi
           git diff --check "$BASE_SHA" "$HEAD_SHA"
       - name: Check shell script syntax
-        run: bash -n scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh
+        run: |
+          for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
+            bash -n "$script"
+          done
       - name: Verify EchoCore architecture & documentation links
         run: python3 -m unittest Tests/test_architecture.py
       - name: Test EchoCore and enforce coverage

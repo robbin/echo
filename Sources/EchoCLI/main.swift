@@ -28,19 +28,19 @@ struct EchoCLI {
                 usageError("未知命令：\(command)")
             }
         } catch DecodingError.dataCorrupted(let context) where context.codingPath.last?.stringValue == "silenceAutoStopSeconds" {
-            fputs("配置错误：silenceAutoStopSeconds 必须是 0 或 20...600 的整数秒\n", stderr)
+            FileHandle.standardError.write(Data("配置错误：silenceAutoStopSeconds 必须是 0 或 20...600 的整数秒\n".utf8))
             exit(1)
         } catch {
-            fputs("错误：\(error.localizedDescription)\n", stderr)
+            FileHandle.standardError.write(Data("错误：\(error.localizedDescription)\n".utf8))
             if command == "replay", args.contains("--save-history"), case PipelineFailure.asrFailed = error {
-                fputs("录音已保留在 recordings/pending/。\n", stderr)
+                FileHandle.standardError.write(Data("录音已保留在 recordings/pending/。\n".utf8))
             }
             exit(1)
         }
     }
 
     static func usageError(_ message: String) -> Never {
-        fputs("参数错误：\(message)\n", stderr)
+        FileHandle.standardError.write(Data("参数错误：\(message)\n".utf8))
         printUsage()
         exit(2)
     }
@@ -170,7 +170,7 @@ struct EchoCLI {
         defer {
             if let temp {
                 do { try fm.removeItem(at: temp) }
-                catch { fputs("无法清理临时回放目录：\(temp.path)\n", stderr) }
+                catch { FileHandle.standardError.write(Data("无法清理临时回放目录：\(temp.path)\n".utf8)) }
             }
         }
         let historyStore = HistoryStore(

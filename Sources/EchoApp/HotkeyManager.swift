@@ -54,8 +54,9 @@ enum HotkeyEventKind {
 }
 
 /// Carbon delivers application-target events on the main thread.
+@MainActor
 final class HotkeyManager {
-    private static let signature = OSType(0x4543484F) // 'ECHO'
+    nonisolated private static let signature = OSType(0x4543484F) // 'ECHO'
 
     private struct Slot {
         let id: UInt32
@@ -69,13 +70,13 @@ final class HotkeyManager {
     private var nextEscapeID: UInt64 = 2
     private var slots: [NormalizedHotkey: Slot] = [:]
     private var escapeSlot: Slot?
-    private var onCancelEscape: (() -> Void)?
+    private var onCancelEscape: (@MainActor () -> Void)?
     private var eventHandlerRef: EventHandlerRef?
-    private let onTrigger: (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void
+    private let onTrigger: @MainActor (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void
 
     private(set) var active: HotkeyGroups = ([], [])
 
-    init(onTrigger: @escaping (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void) {
+    init(onTrigger: @escaping @MainActor (NormalizedHotkey, HotkeyEventKind, UInt64) -> Void) {
         self.onTrigger = onTrigger
     }
 
@@ -125,7 +126,7 @@ final class HotkeyManager {
     }
 
     @discardableResult
-    func registerCancelEscape(onCancel: @escaping () -> Void) -> Bool {
+    func registerCancelEscape(onCancel: @escaping @MainActor () -> Void) -> Bool {
         unregisterCancelEscape()
         guard escapeSlot == nil, let id = UInt32(exactly: nextEscapeID) else { return false }
         nextEscapeID += 2
@@ -199,7 +200,8 @@ final class HotkeyManager {
                     return OSStatus(eventNotHandledErr)
                 }
                 let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                manager.dispatch(hotKeyID.id, kind: kind, at: time)
+                let id = hotKeyID.id
+                MainActor.assumeIsolated { manager.dispatch(id, kind: kind, at: time) }
                 return noErr
             },
             numericCast(events.count), events, Unmanaged.passUnretained(self).toOpaque(), &eventHandlerRef
@@ -207,5 +209,6 @@ final class HotkeyManager {
         return status == noErr && eventHandlerRef != nil
     }
 
-    deinit { unregister() }
+    // The app delegate owns and tears down this application-target handler on the main thread.
+    deinit { MainActor.assumeIsolated { unregister() } }
 }

@@ -71,18 +71,21 @@ package struct LatencyLog: Sendable {
 }
 
 /// Shared by a single recording's pipeline and main-actor cancellation path. No I/O under the lock.
-package final class RecordingLatency: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stoppedAt: ContinuousClock.Instant?
-    private var duration: Double?
-    private var asrStart: ContinuousClock.Instant?
-    private var llmStart: ContinuousClock.Instant?
-    private var asrMs: Int?
-    private var llmMs: Int?
-    private var reconnects = 0
-    private var diagnostics: ASRDiagnostics?
-    private var chunks = 0
-    private var finished = false
+package final class RecordingLatency: Sendable {
+    private struct State {
+        var stoppedAt: ContinuousClock.Instant?
+        var duration: Double?
+        var asrStart: ContinuousClock.Instant?
+        var llmStart: ContinuousClock.Instant?
+        var asrMs: Int?
+        var llmMs: Int?
+        var reconnects = 0
+        var diagnostics: ASRDiagnostics?
+        var chunks = 0
+        var finished = false
+    }
+
+    private let state = Locked(State())
 
     package init() {}
 
@@ -93,66 +96,69 @@ package final class RecordingLatency: @unchecked Sendable {
     }
 
     package func stop(duration: Double?, at now: ContinuousClock.Instant = .now) {
-        lock.withLock {
-            guard stoppedAt == nil else { return }
-            stoppedAt = now
-            self.duration = duration
+        state.withLock { state in
+            guard state.stoppedAt == nil else { return }
+            state.stoppedAt = now
+            state.duration = duration
         }
     }
 
     package func startASR(duration: Double, at now: ContinuousClock.Instant = .now) {
-        lock.withLock {
-            self.duration = duration
-            asrStart = now
+        state.withLock { state in
+            state.duration = duration
+            state.asrStart = now
         }
     }
 
     // App cancellation (including termination) can freeze the log before finish() unwinds.
     package func observeASR(_ snapshot: ASRDiagnostics) {
-        lock.withLock {
-            diagnostics = snapshot.withFeedDropped(diagnostics?.feedDroppedBytes ?? 0)
-            reconnects = snapshot.reconnects
+        state.withLock { state in
+            state.diagnostics = snapshot.withFeedDropped(state.diagnostics?.feedDroppedBytes ?? 0)
+            state.reconnects = snapshot.reconnects
         }
     }
 
     func observeFeedDrop(_ bytes: Int) {
-        lock.withLock { diagnostics?.feedDroppedBytes = bytes }
+        state.withLock { $0.diagnostics?.feedDroppedBytes = bytes }
     }
 
     package func endASR(ms: Int? = nil, reconnects: Int = 0, diagnostics: ASRDiagnostics? = nil) {
-        lock.withLock {
-            asrMs = ms ?? elapsed(asrStart, to: .now)
-            self.reconnects = reconnects
-            self.diagnostics = diagnostics
+        state.withLock { state in
+            state.asrMs = ms ?? elapsed(state.asrStart, to: .now)
+            state.reconnects = reconnects
+            state.diagnostics = diagnostics
         }
     }
 
     // The initial progress event comes after short-text skips and request validation.
     package func startLLM(chunks: Int, at now: ContinuousClock.Instant = .now) {
-        lock.withLock {
-            guard llmStart == nil else { return }
-            llmStart = now
-            self.chunks = chunks
+        state.withLock { state in
+            guard state.llmStart == nil else { return }
+            state.llmStart = now
+            state.chunks = chunks
         }
     }
 
     @discardableResult
     package func endLLM(ms: Int? = nil, chunks: Int? = nil) -> Int {
-        lock.withLock {
-            llmMs = ms ?? elapsed(llmStart, to: .now)
-            if let chunks { self.chunks = chunks }
-            return self.chunks
+        state.withLock { state in
+            state.llmMs = ms ?? elapsed(state.llmStart, to: .now)
+            if let chunks { state.chunks = chunks }
+            return state.chunks
         }
     }
 
     package func finish(_ status: LatencyLog.Status, at now: ContinuousClock.Instant = .now,
                         date: Date = Date()) -> LatencyLog? {
-        lock.withLock {
-            guard !finished else { return nil }
-            finished = true
-            return LatencyLog(date: date, status: status, duration: duration, totalMs: elapsed(stoppedAt, to: now) ?? 0,
-                              asrMs: asrMs ?? elapsed(asrStart, to: now), llmMs: llmMs ?? elapsed(llmStart, to: now),
-                              reconnects: reconnects, chunks: chunks, diagnostics: diagnostics)
+        state.withLock { state in
+            guard !state.finished else { return nil }
+            state.finished = true
+            return LatencyLog(
+                date: date, status: status, duration: state.duration, totalMs: elapsed(state.stoppedAt, to: now) ?? 0,
+                asrMs: state.asrMs ?? elapsed(state.asrStart, to: now),
+                llmMs: state.llmMs ?? elapsed(state.llmStart, to: now),
+                reconnects: state.reconnects, chunks: state.chunks, diagnostics: state.diagnostics
+            )
         }
     }
 }

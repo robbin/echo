@@ -207,7 +207,12 @@ final class WaveformOverlayController {
 
         @objc func tick(_ sender: AnyObject) {
             // A late callback from an invalidated driver must not consume the next recording.
-            guard let owner, owner.displayLink === sender || owner.frameTimer === sender else { return }
+            guard let owner else {
+                (sender as? CADisplayLink)?.invalidate()
+                (sender as? Timer)?.invalidate()
+                return
+            }
+            guard owner.displayLink === sender || owner.frameTimer === sender else { return }
             owner.stepFrame(nowNs: AudioLevelBridge.nowUptimeNs())
         }
     }
@@ -225,13 +230,6 @@ final class WaveformOverlayController {
 
     private static let panelWidth: CGFloat = 680
     private static let panelHeight: CGFloat = 78
-
-    deinit {
-        displayLink?.invalidate()
-        displayLink = nil
-        frameTimer?.invalidate()
-        frameTimer = nil
-    }
 
     func showRecording(
         bridge: AudioLevelBridge, startedAtUptimeNs: UInt64, outputMode: OutputMode, escapeRegistered: Bool

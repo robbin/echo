@@ -87,32 +87,34 @@ package typealias ASRFactory = @Sendable (
 package typealias PolisherFactory = @Sendable (LLMConfig, Vocab) -> PolishHandler
 
 /// Keep the writer reachable until close has finished, even if termination races actor cleanup.
-private final class ActiveWAV: @unchecked Sendable {
-    private let lock = NSLock()
-    private var writer: WAVWriter?
-    private var terminating = false
+private final class ActiveWAV: Sendable {
+    private struct State {
+        var writer: WAVWriter?
+        var terminating = false
+    }
 
-    var current: WAVWriter? { lock.withLock { writer } }
+    private let state = Locked(State())
+    var current: WAVWriter? { state.withLock { $0.writer } }
 
     func open(_ url: URL, makeWriter: (URL) throws -> WAVWriter) throws {
-        try lock.withLock {
-            guard !terminating else { throw CancellationError() }
-            writer = try makeWriter(url)
+        try state.withLock { state in
+            guard !state.terminating else { throw CancellationError() }
+            state.writer = try makeWriter(url)
         }
     }
 
     func close(_ current: WAVWriter, discard: Bool = false) throws {
-        try lock.withLock {
-            defer { writer = nil }
+        try state.withLock { state in
+            defer { state.writer = nil }
             try current.close()
-            if discard && !terminating { try FileManager.default.removeItem(at: current.url) }
+            if discard && !state.terminating { try FileManager.default.removeItem(at: current.url) }
         }
     }
 
     func flushForTermination() throws {
-        try lock.withLock {
-            terminating = true
-            try writer?.close()
+        try state.withLock { state in
+            state.terminating = true
+            try state.writer?.close()
         }
     }
 }

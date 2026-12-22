@@ -58,17 +58,32 @@ private struct TestTransport: LLMHTTPTransport {
     }
 }
 
+private struct InterruptedErrorPage: LLMHTTPTransport {
+    let body: Data
+    let failure: Error
+    let cancelled = Flag()
+
+    func stream(for request: URLRequest) async throws -> LLMHTTPStream {
+        let chunks = AsyncThrowingStream<Data, Error> { continuation in
+            continuation.yield(body)
+            continuation.finish(throwing: failure)
+        }
+        return LLMHTTPStream(statusCode: 503, contentType: "text/html", chunks: chunks) { cancelled.set() }
+    }
+}
+
 struct FixedHTTP: LLMHTTPTransport {
     var status = 200
     var contentType = "application/json"
     var body = ""
+    var cancelled = Flag()
 
     func stream(for request: URLRequest) async throws -> LLMHTTPStream {
         let chunks = AsyncThrowingStream<Data, Error> { continuation in
             for byte in body.utf8 { continuation.yield(Data([byte])) }
             continuation.finish()
         }
-        return LLMHTTPStream(statusCode: status, contentType: contentType, chunks: chunks)
+        return LLMHTTPStream(statusCode: status, contentType: contentType, chunks: chunks) { cancelled.set() }
     }
 }
 
@@ -793,11 +808,99 @@ extension TestRunner {
             try expect(context == "原文\n上文", "unpolished or warned content leaked into recent history")
         }
 
+        await runTest("llmSessionDisablesCookieAndURLCacheStorage") {
+            let cfg = URLSessionLLMTransport.sessionConfiguration()
+            try expect(cfg.httpCookieStorage == nil && !cfg.httpShouldSetCookies && cfg.urlCache == nil,
+                       "LLM session retains cookies or caches responses")
+        }
+
+        await runTest("sseLineLimitCountsUTF8AcrossChunksBeforeNewline") {
+            var buffer = SSELineBuffer(maxLineBytes: 3)
+            try expect(try buffer.append(Data("字\nabc".utf8)) == ["字"], "exact byte limit or reset rejected")
+            do {
+                _ = try buffer.append(Data("x".utf8))
+                throw TestFailure(description: "accepted an oversized partial line")
+            } catch PolishError.responseTooLarge {
+                try expect(buffer.finish() == "abc", "overflow byte was buffered")
+            }
+        }
+
+        await runTest("largeHTTPErrorPreservesStatusDespiteTinyResponseLimit") {
+            // A read past the 4096-byte cap would observe cancellation instead of HTTP 503.
+            let http = InterruptedErrorPage(body: Data(repeating: 0x61, count: 8192), failure: CancellationError())
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                    transport: http, maxResponseBytes: 1)
+            do {
+                _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                throw TestFailure(description: "HTTP error accepted")
+            } catch PolishError.httpError(let status, _) {
+                try expect(status == 503 && http.cancelled.isSet, "lost HTTP status or did not stop after prefix")
+            }
+        }
+
+        await runTest("interruptedHTTPErrorBodyPreservesStatusUnlessCancelled") {
+            let body = Data(#"{"error":{"message":"partial"#.utf8)
+            for failure: Error in [URLError(.networkConnectionLost), CancellationError()] {
+                let http = InterruptedErrorPage(body: body, failure: failure)
+                let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                        transport: http)
+                do {
+                    _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                    throw TestFailure(description: "interrupted error page accepted")
+                } catch PolishError.httpError(let status, let summary) {
+                    try expect(!(failure is CancellationError) && status == 503 && !summary.contains("partial"),
+                               "masked cancellation, lost status or exposed incomplete body")
+                } catch is CancellationError {
+                    try expect(failure is CancellationError, "disconnect treated as task cancellation")
+                }
+                try expect(http.cancelled.isSet, "interrupted error stream not closed")
+            }
+        }
+
+        await runTest("responseLimitsClampToOneByte") {
+            var buffer = SSELineBuffer(maxLineBytes: -1)
+            try expect(try buffer.append(Data("a\n".utf8)) == ["a"], "line limit below one")
+            let http = FixedHTTP(contentType: "text/event-stream", body: ":")
+            let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                                                    transport: http, maxResponseBytes: 0, maxSSELineBytes: -1)
+            do {
+                _ = try await polisher.polish(rawTranscript: "离线测试原文")
+                throw TestFailure(description: "one-byte comment treated as content")
+            } catch PolishError.emptyResponse {
+                try expect(http.cancelled.isSet, "one-byte response was not closed")
+            }
+        }
+
+        await runTest("responseLimitsCancelJSONAndSSEIncludingIgnoredFrames") {
+            let json = #"{"choices":[{"message":{"content":"完成"}}]}"#
+            let frame = #"data: {"choices":[{"delta":{"content":"完成"}}]}"#
+            let sse = ": heartbeat\n" + frame + "\ndata: [DONE]\n"
+            for (type, body, lineLimit, totalLimit, valid) in [
+                ("application/json", json, 1, json.utf8.count, true),
+                ("application/json", json, 100, json.utf8.count - 1, false),
+                ("text/event-stream", sse, frame.utf8.count, sse.utf8.count, true),
+                ("text/event-stream", sse, frame.utf8.count - 1, sse.utf8.count, false),
+                ("text/event-stream", sse, frame.utf8.count, sse.utf8.count - 1, false)
+            ] {
+                let http = FixedHTTP(contentType: type, body: body)
+                let polisher = OpenAICompatiblePolisher(config: LLMConfig(apiKey: "fixture"), vocab: Vocab(),
+                    transport: http, maxResponseBytes: totalLimit, maxSSELineBytes: lineLimit)
+                do {
+                    let result = try await polisher.polish(rawTranscript: "离线测试原文")
+                    try expect(valid && result.text == "完成", "limit bypass or wrong result")
+                } catch PolishError.responseTooLarge {
+                    try expect(!valid && PolishError.responseTooLarge.localizedDescription.contains("超过"),
+                               "rejected exact boundary or missing explanation")
+                }
+                try expect(http.cancelled.isSet, "did not close response")
+            }
+        }
+
         await runTest("sseLineBufferSplitUTF8CRLFAndFinalLine") {
             var buffer = SSELineBuffer()
             var lines: [String] = []
             for byte in "data: 中文🎙️\r\n\r\n第二行\n末行🙂".utf8 {
-                lines += buffer.append(Data([byte]))
+                lines += try buffer.append(Data([byte]))
             }
             try expect(lines == ["data: 中文🎙️", "", "第二行"], "invalid byte or CRLF boundary")
             try expect(buffer.finish() == "末行🙂", "unterminated final line lost")

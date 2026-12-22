@@ -45,15 +45,14 @@ package struct WindowSnapshot: Sendable {
 }
 
 /// Owned by one in-process HistoryStore. Keep IDs, never a second copy of drafts.
-package final class RecentHistoryContext: @unchecked Sendable {
-    private let lock = NSLock()
-    private var bindings: [(id: String, session: WindowSnapshot.Session)] = []
+package final class RecentHistoryContext: Sendable {
+    private let bindings = Locked<[(id: String, session: WindowSnapshot.Session)]>([])
     private static let lifetime: TimeInterval = 180
 
     package init() {}
 
     package func remember(id: String, session: WindowSnapshot.Session) {
-        lock.withLock {
+        bindings.withLock { bindings in
             bindings.removeAll { $0.id == id }
             if bindings.count == 20 { bindings.removeFirst() }
             bindings.append((id, session))
@@ -65,7 +64,7 @@ package final class RecentHistoryContext: @unchecked Sendable {
     }
 
     func forget(id: String) {
-        lock.withLock { bindings.removeAll { $0.id == id } }
+        bindings.withLock { $0.removeAll { $0.id == id } }
     }
 
     package func build(
@@ -77,7 +76,7 @@ package final class RecentHistoryContext: @unchecked Sendable {
               current.asrWarning == nil, current.audioWarning == nil, current.errorMessage == nil else { return nil }
         let raw = current.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, raw.count <= 120 else { return nil }
-        let ids = lock.withLock { Set(bindings.compactMap { $0.session == session ? $0.id : nil }) }
+        let ids = bindings.withLock { Set($0.compactMap { $0.session == session ? $0.id : nil }) }
         var matched: [String] = []
         for entry in entries {
             guard entry.id != current.id, ids.contains(entry.id), entry.trustedAppName == session.appName,
