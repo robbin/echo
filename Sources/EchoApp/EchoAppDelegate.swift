@@ -630,8 +630,8 @@ final class EchoAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showPasteFailure(_ issue: PasteIssue = .writeFailed, warning: String? = nil,
                                   source: ToastSource = .session) {
         let message = issue.message(warning: warning)
-        lastErrorText = message
-        overlay.showToast(message, isError: true, duration: 3.5, source: source)
+        if issue.isFailure { lastErrorText = message }
+        overlay.showToast(message, isError: issue.isErrorToast(warning: warning), duration: 3.5, source: source)
         updateStatusBarAppearance()
     }
 

@@ -6,6 +6,17 @@ package enum PasteIssue: String {
     case writeFailed = "无法写入剪贴板或发送粘贴快捷键，请从最近记录复制"
     case rollbackFailed = "写入剪贴板失败，未能恢复原剪贴板，结果已保存至最近记录"
 
+    package var isFailure: Bool {
+        switch self {
+        case .writeFailed, .rollbackFailed: return true
+        case .unreadable, .clipboardChanged: return false
+        }
+    }
+
+    package func isErrorToast(warning: String?) -> Bool {
+        isFailure || warning != nil
+    }
+
     package func message(warning: String?) -> String {
         [warning, rawValue].compactMap { $0 }.joined(separator: "。")
     }
@@ -18,10 +29,8 @@ package enum PasteOutcome: Equatable {
     case copiedDueToAppSwitch
 
     package func logStatus(usedRawFallback: Bool) -> LatencyLog.Status {
-        switch self {
-        case .notPasted(.writeFailed), .notPasted(.rollbackFailed): return .failed
-        default: return usedRawFallback ? .fallback : .ok
-        }
+        if case .notPasted(let issue) = self, issue.isFailure { return .failed }
+        return usedRawFallback ? .fallback : .ok
     }
 
     package static func warning(usedRawFallback: Bool, asrWarning: String?) -> String? {

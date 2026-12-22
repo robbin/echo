@@ -322,6 +322,9 @@ extension TestRunner {
                     for (issue, message) in messages {
                         try expect(issue.message(warning: warning) == prefix + message, "warning lost or reordered")
                         let failed = issue == .writeFailed || issue == .rollbackFailed
+                        try expect(issue.isFailure == failed, "wrong persistent failure classification for \(issue)")
+                        try expect(issue.isErrorToast(warning: warning) == (failed || fallback || asr != nil),
+                                   "protective skip raised a false alarm or hid an existing warning")
                         try expect(PasteOutcome.notPasted(issue).logStatus(usedRawFallback: fallback) ==
                                    (failed ? .failed : (fallback ? .fallback : .ok)), "wrong latency status")
                     }
