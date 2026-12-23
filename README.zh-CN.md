@@ -449,9 +449,9 @@ python3 -m unittest Tests/test_cli.py
 git diff --check
 ```
 
-- 覆盖率门禁统计 `Sources/EchoCore/*.swift` 全部核心文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
+- 覆盖率门禁递归统计 `Sources/EchoCore/` 下的全部 Swift 文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
 - `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
-- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
+- [GitHub Actions](.github/workflows/ci.yml) 在推送到 `main`、推送 `v*` 标签或向 `main` 提交 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
 
 ## 延伸文档
 

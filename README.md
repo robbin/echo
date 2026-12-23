@@ -292,7 +292,7 @@ swift run echo-tests --filter mute
 swift run echo-tests --filter=timeout --list
 ```
 
-Run the full offline checks from the repository root (see [CI](.github/workflows/ci.yml)). The syntax loop checks each script without installing the app or syncing configuration:
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pushes of `v*` tags and PRs targeting `main`. Run the full offline checks from the repository root. The syntax loop checks each script without installing the app or syncing configuration:
 
 ```bash
 for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
@@ -307,7 +307,7 @@ python3 -m unittest Tests/test_cli.py
 git diff --check
 ```
 
-`scripts/test-coverage.sh` enforces full-file coverage across all `Sources/EchoCore/*.swift` files (global Lines ≥ 90%, Functions ≥ 88%, Regions ≥ 85%, and every file Lines ≥ 80%).
+`scripts/test-coverage.sh` checks every Swift file under `Sources/EchoCore/`, including subdirectories (global Lines ≥ 90%, Functions ≥ 88%, Regions ≥ 85%, and every file Lines ≥ 80%).
 
 ## Documentation
 

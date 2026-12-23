@@ -260,9 +260,10 @@ LLM 连接复用 `ephemeral` 会话，禁用 Cookie 存取和 URL 缓存。HTTP 
 
 - 快速回归使用 `swift run echo-tests`；`--filter <pattern>` 或 `--filter=<pattern>` 按测试名子串筛选，忽略大小写，`--list` 只列名称。筛选无匹配返回 1，参数错误返回 2。覆盖率脚本始终无参数运行全套测试。
 - 交付前用 `bash -n` 逐个检查 `scripts/install.sh`、`scripts/build-app.sh`、`scripts/test-coverage.sh`、`scripts/sync-config.sh`，不执行安装或同步。再依次运行 `python3 -m unittest Tests/test_architecture.py`、`./scripts/test-coverage.sh`、`python3 -m unittest Tests/test_benchmark_samples.py`、`swift build --product echo-cli`、`python3 -m unittest Tests/test_cli.py`、`./scripts/build-app.sh`、`git diff --check`。这些步骤不调用真实语音或润色服务，也不启动已安装的 App。
+- 架构测试递归检查 EchoCore 和 EchoCLI 的导入：每个核心文件只能且必须导入 Foundation，CLI 只允许 Foundation 和 EchoCore。`swift package dump-package` 校验四个目标的精确依赖、Swift 6 模式、零外部依赖及 Core / CLI 无链接设置。文档本地链接须在仓库内且目标存在。
 - 覆盖率脚本用 SwiftPM 的 `.build/coverage` 独立插桩，动态查询二进制路径。每次执行创建独立临时配置和 profile，退出时清理；Swift 测试失败即返回原退出码。加 `--html` 可在 `.build/coverage/html/index.html` 查看逐行结果。
-- 仅统计 `Sources/EchoCore/*.swift`。每个文件必须出现在 LLVM 导出中，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
+- 递归统计 `Sources/EchoCore/` 下的全部 Swift 文件。LLVM 报告、导出、HTML 和门禁共用同一份源码清单，每个文件必须在 LLVM 导出中恰好出现一次，Lines、Functions、Regions 分母均须大于零。全局分别汇总各项的覆盖数和总数再比较，不平均文件百分比。Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%；单文件 Lines ≥ 80%。LLVM Regions 是源码区域，不等同于 Node/V8 的分支覆盖率。
 - 热键离线回归覆盖单对象与数组重存、去重和部分冲突、多槽转移和注册失败回退、软硬告警、400 ms 边界、启动取消、乱序释放及模式切换。CLI 检查 `doctor` 的多键展示与冲突诊断。
 - 离线回归覆盖新旧配置与重存、按模式和主机生成请求、固定前缀与词表保序、149/150/151 字边界、半句方向与列表合并、思考流取消及异常、段首泄漏和单块安全重试。CLI 回环检查实际双档请求，评测替身检查 `--translate`、模式与空译稿判定、报告换行和样本隔离。真实模型分档、首字延迟、改写与排版效果需另行联网验收。
 - 离线测试通过替身验证服务协议和失败处理，CLI 单字直译使用本机回环 HTTP 替身，收尾失败用本机回环地址上已绑定但不监听的端口模拟断连。EchoCore 用合成 PCM 与模拟时钟验证短窗统计、双源切换、不同帧率下的起音与回落、语音确认和无声超时，另测菜单与浮窗提示优先级。覆盖率不包含 EchoApp；真实 URLSession 传输、系统热键、麦克风、浮窗刷新与跨应用粘贴仍需真机验证。只读 `doctor` / `history` 不联网；真实 `polish`、`replay` 与样本评测须显式联网并隔离配置，示例见 [README](../README.md)。
-- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push 和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统和 Swift / LLVM 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 45 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。
+- [CI 工作流](../.github/workflows/ci.yml) 对 `main` 的 push、`v*` 标签推送和目标为 `main` 的 PR 运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。使用 `macos-latest`，先输出系统、Swift、LLVM、Python 和 Bash 版本，再只读检出并验证；同一 ref 的新运行取消旧运行，限时 45 分钟。托管镜像带完整 Xcode，仍需在本机纯 CommandLineTools 环境验证。若要强制合并前通过，需另行配置仓库分支保护。

@@ -50,6 +50,9 @@ Echo 是开源、极简的 macOS 原生菜单栏语音输入工具。
 交付前在仓库根目录依次执行：
 
 ```bash
+for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
+  bash -n "$script" || exit 1
+done
 python3 -m unittest Tests/test_architecture.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
