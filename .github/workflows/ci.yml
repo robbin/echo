@@ -51,6 +51,8 @@ jobs:
           done
       - name: Verify architecture, package contract & documentation links
         run: python3 -m unittest Tests/test_architecture.py
+      - name: Verify script helpers and build safeguards
+        run: python3 -m unittest Tests/test_scripts.py
       - name: Test EchoCore and enforce coverage
         run: ./scripts/test-coverage.sh
       - name: Test isolated benchmark

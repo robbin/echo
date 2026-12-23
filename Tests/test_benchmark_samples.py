@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -228,6 +229,51 @@ class BenchmarkTests(unittest.TestCase):
                 with self.assertRaisesRegex(bench.RejectedSample, "不支持的音频格式"):
                     bench.resolve_sample(samples.resolve(), {"name": name, "id": "fallback"})
 
+    def test_ffmpeg_override_path_and_fallback_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            override, system, fallback = (root / name for name in ("custom ffmpeg", "ffmpeg", "fallback"))
+            for path in (override, system, fallback):
+                path.touch(mode=0o700)
+            with patch.dict(os.environ, PATH=tmp, ECHO_FFMPEG_BIN=str(override)), \
+                 patch.object(bench, "FFMPEG_BIN", str(fallback)):
+                self.assertEqual(bench.resolve_ffmpeg(), str(override))
+                os.environ["ECHO_FFMPEG_BIN"] = override.name
+                self.assertEqual(bench.resolve_ffmpeg(), str(override))
+                os.environ["ECHO_FFMPEG_BIN"] = ""
+                self.assertEqual(bench.resolve_ffmpeg(), str(system))
+                system.unlink()
+                self.assertEqual(bench.resolve_ffmpeg(), str(fallback))
+                fallback.chmod(0o600)
+                with self.assertRaisesRegex(bench.RejectedSample, "未找到.*FFmpeg"):
+                    bench.resolve_ffmpeg()
+
+    def test_invalid_ffmpeg_override_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ffmpeg").touch(mode=0o700)
+            (root / "not-executable").touch(mode=0o600)
+            for invalid in ("missing", tmp, str(root / "not-executable")):
+                with self.subTest(invalid=invalid), patch.dict(os.environ, PATH=tmp, ECHO_FFMPEG_BIN=invalid), \
+                     self.assertRaisesRegex(bench.RejectedSample, "ECHO_FFMPEG_BIN"):
+                    bench.resolve_ffmpeg()
+
+    def test_missing_ffmpeg_report_contains_reason_without_running_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sample.wav").touch()
+            report = root / "report.md"
+            argv = [str(SCRIPT), tmp, "--output", str(report)]
+            output = io.StringIO()
+            with patch.dict(os.environ, PATH=tmp, ECHO_FFMPEG_BIN=""), patch.object(sys, "argv", argv), \
+                 patch.object(bench, "FFMPEG_BIN", str(root / "missing")), \
+                 patch.object(bench, "build_cli", return_value=Path("unused")), \
+                 patch.object(subprocess, "run") as run, redirect_stdout(output):
+                self.assertEqual(bench.main(), 1)
+                run.assert_not_called()
+            for message in (output.getvalue(), report.read_text()):
+                self.assertIn("未找到可执行的 FFmpeg", message)
+
     def test_replay_forces_local_audio_demuxers_and_only_pcm_bypasses_ffmpeg(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -235,17 +281,21 @@ class BenchmarkTests(unittest.TestCase):
                 src = root / ("sample" + ext)
                 src.write_bytes(bytes(16))
                 self.assertEqual(bench.resolve_sample(root, {"name": src.name}), src)
-                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run:
+                with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="")) as run, \
+                     patch.object(bench, "resolve_ffmpeg", return_value="/fake/ffmpeg") as resolve:
                     bench.replay(Path("echo-cli"), src, True, b"{}", b"")
                 cli = run.call_args_list[-1].args[0]
                 self.assertEqual(cli[:2], ["echo-cli", "replay"])
                 if expected is None:
+                    resolve.assert_not_called()
                     self.assertEqual(run.call_count, 1)
                     self.assertEqual(cli[-1], str(src))
                     continue
                 self.assertEqual(run.call_count, 2)
                 conversion = run.call_args_list[0]
                 cmd = conversion.args[0]
+                resolve.assert_called_once_with()
+                self.assertEqual(cmd[0], "/fake/ffmpeg")
                 self.assertTrue(conversion.kwargs["check"])
                 self.assertEqual(cmd[cmd.index("-i") + 1], str(src))
                 options = cmd[:cmd.index("-i")]

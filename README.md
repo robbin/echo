@@ -48,7 +48,7 @@ cd echo
 ./scripts/install.sh
 ```
 
-`./scripts/install.sh` runs offline tests, compiles a Release `build/Echo.app`, verifies its code signature, atomically replaces `/Applications/Echo.app` (use `--dest` to override, `--no-launch` to skip launch), and starts Echo.
+`./scripts/install.sh` runs offline tests, compiles a Release `build/Echo.app`, verifies its code signature, atomically replaces `/Applications/Echo.app` (use `--dest` to override, `--no-launch` to skip launch), and starts Echo. The build is staged and verified before replacing the previous artifact. Installation refuses symlink targets and existing bundles without an executable Echo binary and matching application metadata.
 
 To preserve macOS Microphone and Accessibility permissions across rebuilds, create a free local code-signing certificate in Keychain Access (e.g. `Echo Dev`) and pass:
 
@@ -253,7 +253,7 @@ Echo reloads vocabulary at the start of each recording. Terms help the ASR servi
 
 ### Recover a recording
 
-Open recent history and choose the action to reveal the recording in Finder. If no entry was saved, look in `~/.config/echo/recordings/pending/`. Pending files are outside the normal quota. A recording with a WAV warning stays there even after a successful retry. History is in `history/entries.jsonl`. Keep these files private.
+Open recent history and choose the action to reveal the recording in Finder. If no entry was saved, look in `~/.config/echo/recordings/pending/`. Pending files are outside the normal quota. A recording with a WAV warning stays there even after a successful retry. History is in `history/entries.jsonl`. Before rewriting it, Echo saves unreadable nonblank lines in `history/entries.unreadable.jsonl` (`0600`), keeping the most recent lines up to the history limit. If recovery fails, the original history stays intact. Keep both files private.
 
 Audio goes to the configured ASR service. The LLM can receive the transcript, vocabulary, an app name and, for short Chinese follow-ups in the same verified window, up to two recent drafts (200 characters total, within three minutes). Window titles stay local. Translation, manual retries and CLI replay do not include recent drafts.
 
@@ -292,6 +292,8 @@ swift run echo-tests --filter mute
 swift run echo-tests --filter=timeout --list
 ```
 
+For sample benchmarks, `.pcm` files need no conversion. For other supported formats, set `ECHO_FFMPEG_BIN` to an executable path or command name. An invalid override stops conversion. Without an override, Echo checks `PATH` and then `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`.
+
 [CI](.github/workflows/ci.yml) runs on pushes to `main`, pushes of `v*` tags and PRs targeting `main`. Run the full offline checks from the repository root. The syntax loop checks each script without installing the app or syncing configuration:
 
 ```bash
@@ -299,6 +301,7 @@ for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh s
   bash -n "$script" || exit 1
 done
 python3 -m unittest Tests/test_architecture.py
+python3 -m unittest Tests/test_scripts.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli

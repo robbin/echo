@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -136,6 +137,21 @@ class RejectedSample(ValueError):
     pass
 
 
+def resolve_ffmpeg() -> str:
+    override = os.environ.get("ECHO_FFMPEG_BIN")
+    if override:
+        executable = shutil.which(override)
+        if not executable or not Path(executable).is_file():
+            raise RejectedSample("ECHO_FFMPEG_BIN 未指向可执行的 FFmpeg 文件")
+        return executable
+    executable = shutil.which("ffmpeg")
+    if executable and Path(executable).is_file():
+        return executable
+    if Path(FFMPEG_BIN).is_file() and os.access(FFMPEG_BIN, os.X_OK):
+        return FFMPEG_BIN
+    raise RejectedSample("未找到可执行的 FFmpeg，请安装 FFmpeg 或设置 ECHO_FFMPEG_BIN")
+
+
 def input_demuxer(path: Path) -> str | None:
     suffix = path.suffix.lower()
     if suffix not in FORMATS:
@@ -156,7 +172,7 @@ def replay(cli: Path, src: Path, fast: bool, config: bytes, vocab: bytes, transl
             return "ASR 失败", {}
         if demuxer is not None:
             audio = root / "sample.wav"
-            ffmpeg = FFMPEG_BIN if os.path.exists(FFMPEG_BIN) else "ffmpeg"
+            ffmpeg = resolve_ffmpeg()
             # Never probe playlists/concat inputs or follow external MOV tracks.
             options = ["-protocol_whitelist", "file", "-f", demuxer]
             if demuxer == "mov":

@@ -18,6 +18,7 @@ for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh s
   bash -n "$script" || exit 1
 done
 python3 -m unittest Tests/test_architecture.py
+python3 -m unittest Tests/test_scripts.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli

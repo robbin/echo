@@ -76,7 +76,7 @@ cd echo
 3. 将新包复制到目标目录下的临时目录并验证签名，确认目标应用已退出后再原子替换，默认安装到 `/Applications/Echo.app`
 4. 自动启动 Echo；加 `--no-launch` 可只安装不启动
 
-更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。替换前会再次检查目标，拒绝符号链接和缺少 Echo 可执行文件的旧包。复制、签名验证或原子替换失败时，旧包保留在原处。
+更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。替换前会再次检查目标，拒绝符号链接、缺少 Echo 可执行文件或应用标识信息不符的旧包。复制、签名验证或原子替换失败时，旧包保留在原处。
 
 可用 `--dest <目录>` 指定安装位置，例如 `./scripts/install.sh --dest "$HOME/Applications" --no-launch`。用 `-h` 或 `--help` 查看参数。
 
@@ -350,6 +350,7 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
 - `~/.config/echo/vocab.txt`（首次创建时 `0600`）：个人词表与误听纠错映射
 - `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿或英文译稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
+- `~/.config/echo/history/entries.unreadable.jsonl`（`0600`）：重写历史前保留无法解码的非空原始行，按历史条数上限保留最近的记录。转存失败时不改写主历史。恢复文件可能含口述正文，请妥善保管。
 - `~/.config/echo/latency.log`（`0600`）：仅 App 录音写入，保留最近 1000 行，不含正文。觉得慢时看最后一行：`total` 是停录到输出的总耗时，`asr` 和 `llm` 是识别收尾和润色或翻译耗时，`reconnect` 和 `chunks` 是重连次数和分段数
 - `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别、整理或翻译失败、原文待处理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
@@ -416,7 +417,7 @@ python3 scripts/benchmark-samples.py /path/to/samples --output /tmp/echo-polish.
 python3 scripts/benchmark-samples.py /path/to/samples --translate --config /path/to/test-config.json --output /tmp/echo-english.md
 ```
 
-样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
+样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。可用 `ECHO_FFMPEG_BIN` 指定可执行路径或命令名，指定无效时直接报告错误。未指定时依次查找 `PATH` 中的 `ffmpeg` 和 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
 
 不传 `--config` 时使用新装默认档位和空词表。显式传入空路径会报错退出，不回退到默认服务。传入有效路径时从指定配置提取允许的参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
 
@@ -441,6 +442,7 @@ for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh s
   bash -n "$script" || exit 1
 done
 python3 -m unittest Tests/test_architecture.py
+python3 -m unittest Tests/test_scripts.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
@@ -450,7 +452,7 @@ git diff --check
 ```
 
 - 覆盖率门禁递归统计 `Sources/EchoCore/` 下的全部 Swift 文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
-- `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
+- `./scripts/build-app.sh` 在工作区暂存并验签，成功后原子替换 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
 - [GitHub Actions](.github/workflows/ci.yml) 在推送到 `main`、推送 `v*` 标签或向 `main` 提交 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
 
 ## 延伸文档
