@@ -26,7 +26,7 @@ For full Chinese documentation, design philosophy, and product comparisons, see 
 - **Pure Swift, zero dependencies**: Built directly on AppKit, Foundation, AVAudioEngine, and Carbon—minimal memory and battery footprint, with `Sources/EchoCore/` strictly Foundation-only.
 - **Hybrid tap-or-hold hotkeys**: Defaults to `Option+Space` and `Option+E` (no single-key `Fn` hijacking, no Input Monitoring permission). Short-press toggles long dictation; press-and-hold (≥ 400 ms) stops on release.
 - **Direct Chinese-to-English dictation**: Press `Option+Shift+Space` or `Option+Shift+E` (or toggle continuous English mode in the menu) to dictate in Chinese and output idiomatic English directly while preserving the raw transcript.
-- **Automatic paste safeguards**: A non-activating `NSPanel` keeps focus on your app. Echo checks its PID, skips known secure fields and marks temporary clipboard entries as transient. Temporary writes and restoration stay on this Mac.
+- **Automatic paste safeguards**: A non-activating `NSPanel` keeps focus on your app. Echo checks its PID, skips known secure fields and marks temporary clipboard entries as transient. Temporary writes and restoration stay on this Mac. Clipboard managers may ignore these markers.
 - **Recoverable recordings**: Incrementally writes local 16 kHz WAV audio to `recordings/pending/`, atomically persists the raw ASR transcript before polishing/translation, supports continuous multi-minute dictation (`server_vad` + auto-reconnect), and chunks long transcripts (default ≥ 1,800 chars) concurrently.
 - **Dual-layer personal vocabulary**: Plain-text `~/.config/echo/vocab.txt` feeds both upstream realtime ASR hints and downstream LLM polishing (`term` and `wrong -> right` mappings).
 - **Bring your own keys**: Echo connects directly to DashScope ASR and your chosen OpenAI-compatible LLM. No Echo account or telemetry. Local files live under `~/.config/echo/` by default (`0700` directories, `0600` files).
@@ -35,6 +35,7 @@ For full Chinese documentation, design philosophy, and product comparisons, see 
 
 - macOS 14.0 (Sonoma) or later
 - Apple Command Line Tools with a Swift 6 toolchain (`xcode-select --install`, no full Xcode needed). Check with `swift --version`. All four SwiftPM targets use Swift 6 language mode.
+- Python 3.9+ for offline scripts and tests. Use `/usr/bin/python3` if it meets this requirement, or Homebrew Python 3.9+ (`python3 --version`).
 - Alibaba DashScope API key for realtime ASR (`DASHSCOPE_API_KEY`)
 - Optional: OpenAI-compatible LLM API key for polishing and English translation (disable via `llm.enabled: false` for raw ASR only)
 
@@ -42,19 +43,30 @@ For full Chinese documentation, design philosophy, and product comparisons, see 
 
 ### 1. Build and Install Locally
 
+Echo is distributed as source through the [official repository](https://github.com/robbin/echo) and its [Git tags](https://github.com/robbin/echo/tags). There are no prebuilt binaries or Apple-notarized installers.
+
 ```bash
 git clone https://github.com/robbin/echo.git
 cd echo
 ./scripts/install.sh
 ```
 
-`./scripts/install.sh` runs offline tests, compiles a Release `build/Echo.app`, verifies its code signature, atomically replaces `/Applications/Echo.app` (use `--dest` to override, `--no-launch` to skip launch), and starts Echo.
+`./scripts/install.sh` runs offline tests, compiles a Release `build/Echo.app`, verifies its code signature, atomically replaces `/Applications/Echo.app` (use `--dest` to override, `--no-launch` to skip launch), and starts Echo. The build is staged and verified before replacing the previous artifact. Installation refuses symlink targets and existing bundles without an executable Echo binary and matching application metadata.
 
-To preserve macOS Microphone and Accessibility permissions across rebuilds, create a free local code-signing certificate in Keychain Access (e.g. `Echo Dev`) and pass:
+Builds use a local ad-hoc signature (`-`) by default, without Developer ID signing or Apple notarization. Reusing a self-signed certificate only stabilizes the local signing identity and can reduce repeated Microphone and Accessibility prompts. Create one in Keychain Access (e.g. `Echo Dev`) and run:
 
 ```bash
 ECHO_SIGN_IDENTITY="Echo Dev" ./scripts/install.sh
 ```
+
+Verify the build and the default installation (adjust the second path if you used `--dest`):
+
+```bash
+codesign --verify --deep --strict --verbose=1 build/Echo.app
+codesign --verify --deep --strict --verbose=1 /Applications/Echo.app
+```
+
+`codesign --verify` checks the signature integrity of the local artifact. For source provenance, check the official repository and the corresponding version tag. To roll back, check out a known-good tag and rebuild and reinstall from it. Reinstallation leaves configuration and history under `~/.config/echo/` intact.
 
 ### 2. Configure API Keys
 
@@ -253,9 +265,9 @@ Echo reloads vocabulary at the start of each recording. Terms help the ASR servi
 
 ### Recover a recording
 
-Open recent history and choose the action to reveal the recording in Finder. If no entry was saved, look in `~/.config/echo/recordings/pending/`. Pending files are outside the normal quota. A recording with a WAV warning stays there even after a successful retry. History is in `history/entries.jsonl`. Keep these files private.
+Open recent history and choose the action to reveal the recording in Finder. If no entry was saved, look in `~/.config/echo/recordings/pending/`. Pending files are outside the normal quota. A recording with a WAV warning stays there even after a successful retry. History is in `history/entries.jsonl`. Before rewriting it, Echo saves unreadable nonblank lines in `history/entries.unreadable.jsonl` (`0600`), keeping the most recent lines up to the history limit. If recovery fails, the original history stays intact. Keep both files private.
 
-Audio goes to the configured ASR service. The LLM can receive the transcript, vocabulary, an app name and, for short Chinese follow-ups in the same verified window, up to two recent drafts (200 characters total, within three minutes). Window titles stay local. Translation, manual retries and CLI replay do not include recent drafts.
+ASR receives audio and may receive personal vocabulary hints. The LLM may receive the transcript, vocabulary and the application’s base name. Only initial automatic Chinese polishing of 1–120 characters may include up to two polished drafts from the same verified window (200 characters total, within three minutes). Window titles stay local. Translation, manual retries and CLI replay do not include recent drafts. See [Security & privacy](SECURITY.md).
 
 ### Read the latest timing record
 
@@ -292,13 +304,16 @@ swift run echo-tests --filter mute
 swift run echo-tests --filter=timeout --list
 ```
 
-Run the full offline checks from the repository root (see [CI](.github/workflows/ci.yml)). The syntax loop checks each script without installing the app or syncing configuration:
+For sample benchmarks, `.pcm` files need no conversion. For other supported formats, set `ECHO_FFMPEG_BIN` to an executable path or command name. An invalid override stops conversion. Without an override, Echo checks `PATH` and then `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`.
+
+[CI](.github/workflows/ci.yml) runs on pushes to `main`, pushes of `v*` tags and PRs targeting `main`. Run the full offline checks from the repository root. The syntax loop checks each script without installing the app or syncing configuration:
 
 ```bash
 for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
   bash -n "$script" || exit 1
 done
 python3 -m unittest Tests/test_architecture.py
+python3 -m unittest Tests/test_scripts.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
@@ -307,7 +322,7 @@ python3 -m unittest Tests/test_cli.py
 git diff --check
 ```
 
-`scripts/test-coverage.sh` enforces full-file coverage across all `Sources/EchoCore/*.swift` files (global Lines ≥ 90%, Functions ≥ 88%, Regions ≥ 85%, and every file Lines ≥ 80%).
+`scripts/test-coverage.sh` checks every Swift file under `Sources/EchoCore/`, including subdirectories (global Lines ≥ 90%, Functions ≥ 88%, Regions ≥ 85%, and every file Lines ≥ 80%).
 
 ## Documentation
 

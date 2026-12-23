@@ -26,7 +26,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 - 纯 Swift 原生轻量：直接基于 AppKit、Foundation、AVAudioEngine 与 Carbon 构建，零外部包依赖，内存与电量开销极低。
 - 两种录音手势：默认用 `Option+Space` 或 `Option+E`。长段口述可以短按开始、再按结束；一两句短指令可以按住说话，松手即停。
 - 中文口述，直接输出英文：按 `Option+Shift+Space` 或 `Option+Shift+E` 开始英文直译。Echo 保留识别原文，直接生成英文，不先生成中文整理稿。通常每段调用一次 LLM；检测到疑似上文重复时，仅对异常段重试一次。
-- 不抢焦点、不污染剪贴板：非激活浮窗胶囊展示实时声波与处理进度；自动粘贴前复核前台应用 PID，并为临时剪贴板打上瞬态标记（避免污染 Raycast、Paste、Maccy、Alfred 等剪贴板历史），粘贴后自动恢复原剪贴板内容。临时写入和恢复仅在本机生效，不通过通用剪贴板跨设备同步。
+- 不抢焦点、保护剪贴板：非激活浮窗胶囊展示实时声波与处理进度。自动粘贴前复核前台应用 PID，临时写入和恢复仅在本机生效。Echo 会标记临时内容，但第三方剪贴板管理器可能仍会保存它。
 - 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再整理或翻译；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发处理，合并时保留列表衔接和英文词间空格。录音或处理时可在菜单或胶囊中取消；临时热键注册成功时也可按 `Esc`。
 - 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
 - 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
@@ -36,6 +36,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 
 - macOS 14.0（Sonoma）及以上
 - 带 Swift 6 工具链的 Apple Command Line Tools，无需安装完整 Xcode。四个 SwiftPM target 均使用 Swift 6 语言模式。
+- 离线脚本与测试需要 Python 3.9+。可使用符合版本要求的 `/usr/bin/python3` 或 Homebrew Python 3.9+，用 `python3 --version` 检查。
 - 一个阿里云百炼 API Key（用于 `qwen3-asr-flash-realtime` 实时语音识别）
 - 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于中文整理和英文直译；关闭 LLM 后仅可输出 ASR 原文）
 
@@ -63,6 +64,8 @@ swift --version
 
 ### 第二步：拉取代码并一键本地安装
 
+Echo 目前仅通过[官方公开仓库](https://github.com/robbin/echo)和[版本 Git tag](https://github.com/robbin/echo/tags) 分发源码，不提供预编译应用或经 Apple 公证的安装包。默认构建使用本地 ad-hoc 签名（`-`），未经 Developer ID 签名或 Apple 公证。本地自签名证书仅用于稳定本机签名身份，减少重复授权。
+
 ```bash
 git clone https://github.com/robbin/echo.git
 cd echo
@@ -76,7 +79,7 @@ cd echo
 3. 将新包复制到目标目录下的临时目录并验证签名，确认目标应用已退出后再原子替换，默认安装到 `/Applications/Echo.app`
 4. 自动启动 Echo；加 `--no-launch` 可只安装不启动
 
-更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。替换前会再次检查目标，拒绝符号链接和缺少 Echo 可执行文件的旧包。复制、签名验证或原子替换失败时，旧包保留在原处。
+更新前请先结束录音，等待整理完成。脚本只向目标路径下正在运行的 Echo 请求正常退出，最多等待约 8 秒。若仍未退出，会中止安装，不会强杀；请手动退出后重试。替换前会再次检查目标，拒绝符号链接、缺少 Echo 可执行文件或应用标识信息不符的旧包。复制、签名验证或原子替换失败时，旧包保留在原处。
 
 可用 `--dest <目录>` 指定安装位置，例如 `./scripts/install.sh --dest "$HOME/Applications" --no-launch`。用 `-h` 或 `--help` 查看参数。
 
@@ -85,6 +88,15 @@ cd echo
 ```bash
 git pull && ./scripts/install.sh
 ```
+
+核验构建产物和默认安装位置的签名（使用 `--dest` 时请替换第二条命令的路径）：
+
+```bash
+codesign --verify --deep --strict --verbose=1 build/Echo.app
+codesign --verify --deep --strict --verbose=1 /Applications/Echo.app
+```
+
+`codesign --verify` 只检查当前制品的签名完整性。确认源码来源请核对官方公开仓库及对应版本 tag。如需回退，检出上一个已知正常的 Git tag，重新构建并安装即可。重装不会改动 `~/.config/echo/` 下已有的配置和历史。
 
 ### 第三步：填写 API Key 配置
 
@@ -333,9 +345,9 @@ Swfit -> Swift
 
 ### 数据目录与隐私留底
 
-音频会发送给你配置的 ASR 服务。整理或翻译时，Echo 将转写原文和词表提示发送给配置的 LLM，可附带停录时确认的应用基础名。窗口标题不发送给模型，也不写入新历史。升级不会清除旧历史中已有的标题；重新润色、重新翻译和临时翻译旧记录时，Echo 会省略未经标记的应用名。
+Echo 直连你配置的服务，不经过 Echo 中转。ASR 会收到音频流，也可能收到个人词表中的词条提示。整理或翻译时，Echo 将转写原文和词表提示发送给配置的 LLM，可附带停录时确认的应用基础名。窗口标题不发送给模型，也不写入新历史。升级不会清除旧历史中已有的标题；重新润色、重新翻译和临时翻译旧记录时，Echo 会省略未经标记的应用名。
 
-只有首次自动整理不超过 120 字的中文口述时，才可能附带近 3 分钟的整理稿（最多 2 条，合计不超过 200 字）。Echo 用辅助功能在起录和停录时核对应用身份和焦点窗口。仅当两次核对一致、标题有效且相同，才会选取本次启动以来同一窗口会话中无告警、无错误的中文整理稿。同一应用的不同窗口即使标题相同，也不共享整理稿。标题和窗口标识只在内存中短暂用于匹配，重启后关联清空。
+只有首次自动整理 1–120 字的中文口述时，才可能附带近 3 分钟的整理稿（最多 2 条，合计不超过 200 字）。Echo 用辅助功能在起录和停录时核对应用身份和焦点窗口。仅当两次核对一致、标题有效且相同，才会选取本次启动以来同一窗口会话中无告警、无错误的中文整理稿。同一应用的不同窗口即使标题相同，也不共享整理稿。标题和窗口标识只在内存中短暂用于匹配，重启后关联清空。
 
 标题缺失、仅为应用名、读取超时、窗口或标题变化、应用 PID 或标识不同，均不附带最近历史。英文直译、手动重试、历史临时翻译和 CLI 回放也不附带最近历史。长稿分段只参考同一次口述的前段原文末尾。手动改写后的稿件，以及英文、未知模式、禁用历史、取消、失败或跳过整理的记录，都不会作为上文发送。
 
@@ -350,6 +362,7 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 - `~/.config/echo/config.json`（`0600`）：服务端点、快捷键与运行参数
 - `~/.config/echo/vocab.txt`（首次创建时 `0600`）：个人词表与误听纠错映射
 - `~/.config/echo/history/entries.jsonl`（`0600`）：默认保留最近 1000 条转写记录（含 ASR 原文与整理稿或英文译稿）；菜单从最近一次已发布的内存快照读取最新 20 条及总数，不等待磁盘提交。超过 20 条时显示 `最近记录（20 / 总数）`。当天显示 `HH:mm`，其他日期显示 `MM-dd HH:mm`
+- `~/.config/echo/history/entries.unreadable.jsonl`（`0600`）：重写历史前保留无法解码的非空原始行，按历史条数上限保留最近的记录。转存失败时不改写主历史。恢复文件可能含口述正文，请妥善保管。
 - `~/.config/echo/latency.log`（`0600`）：仅 App 录音写入，保留最近 1000 行，不含正文。觉得慢时看最后一行：`total` 是停录到输出的总耗时，`asr` 和 `llm` 是识别收尾和润色或翻译耗时，`reconnect` 和 `chunks` 是重连次数和分段数
 - `~/.config/echo/recordings/pending/`（`0700`）：新录音先写入此目录；异常退出、历史写入失败、识别、整理或翻译失败、原文待处理及存在识别或 WAV 写入、关闭告警的录音都会留在这里，不受普通录音配额清理影响
 - `~/.config/echo/recordings/` 顶层：仅无告警且处理完成的录音移入此处，默认保留最近 1000 条（16 kHz 单声道 WAV，约 1.9 MB/分钟，权限 `0600`）
@@ -416,7 +429,7 @@ python3 scripts/benchmark-samples.py /path/to/samples --output /tmp/echo-polish.
 python3 scripts/benchmark-samples.py /path/to/samples --translate --config /path/to/test-config.json --output /tmp/echo-english.md
 ```
 
-样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
+样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。可用 `ECHO_FFMPEG_BIN` 指定可执行路径或命令名，指定无效时直接报告错误。未指定时依次查找 `PATH` 中的 `ffmpeg` 和 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
 
 不传 `--config` 时使用新装默认档位和空词表。显式传入空路径会报错退出，不回退到默认服务。传入有效路径时从指定配置提取允许的参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
 
@@ -441,6 +454,7 @@ for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh s
   bash -n "$script" || exit 1
 done
 python3 -m unittest Tests/test_architecture.py
+python3 -m unittest Tests/test_scripts.py
 ./scripts/test-coverage.sh
 python3 -m unittest Tests/test_benchmark_samples.py
 swift build --product echo-cli
@@ -449,9 +463,9 @@ python3 -m unittest Tests/test_cli.py
 git diff --check
 ```
 
-- 覆盖率门禁统计 `Sources/EchoCore/*.swift` 全部核心文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
-- `./scripts/build-app.sh` 只生成当前工作区的 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
-- [GitHub Actions](.github/workflows/ci.yml) 在 push `main` 与 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
+- 覆盖率门禁递归统计 `Sources/EchoCore/` 下的全部 Swift 文件：全局 Lines ≥ 90%、Functions ≥ 88%、Regions ≥ 85%，单文件 Lines ≥ 80%。运行 `./scripts/test-coverage.sh --html` 可生成本地逐行报告 `.build/coverage/html/index.html`。
+- `./scripts/build-app.sh` 在工作区暂存并验签，成功后原子替换 `build/Echo.app`，自动从最近 Git tag 注入版本号并展示在菜单栏底部（可通过 `ECHO_VERSION` 覆盖），不覆盖已安装的 `/Applications/Echo.app`。
+- [GitHub Actions](.github/workflows/ci.yml) 在推送到 `main`、推送 `v*` 标签或向 `main` 提交 PR 时运行覆盖率、评测脚本测试、CLI 构建及测试和 App 打包。`bash -n` 逐个检查安装、打包、覆盖率和配置同步脚本的语法，不执行安装或同步。
 
 ## 延伸文档
 

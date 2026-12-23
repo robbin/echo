@@ -234,7 +234,8 @@ public final class HistoryStore: Sendable {
 
         if original != nil { try Task.checkCancellation() }
         let (entries, limit, keepRecordings) = snapshot.withLock { ($0.entries, $0.limit, $0.keepRecordings) }
-        var disk = try loadFromDisk(decoder: transaction.decoder)
+        var unreadable: [Data] = []
+        var disk = try loadFromDisk(decoder: transaction.decoder) { unreadable.append($0) }
         try recoverAudioMoveLocked(disk)
         var entry = proposed
         let index = disk.firstIndex { $0.id == entry.id }
@@ -270,7 +271,16 @@ public final class HistoryStore: Sendable {
         disk.insert(entry, at: min(index ?? 0, limit - 1))
         let next = Array(disk.prefix(limit))
         do {
-            try saveToDiskLocked(next, isConditionalUpdate: original != nil, encoder: transaction.encoder)
+            var data = Data()
+            for record in next {
+                data.append(try transaction.encoder.encode(record))
+                data.append(0x0A)
+            }
+            if !unreadable.isEmpty {
+                if original != nil { try Task.checkCancellation() }
+                try archiveUnreadableLocked(unreadable, limit: limit)
+            }
+            try writePrivateLocked(data, to: fileURL, isConditionalUpdate: original != nil)
             // Only the winning automatic commit can establish a binding. A manual
             // rewrite must not inherit one; a stale writer returning early cannot add one.
             if let recordingSession, entry.outputMode == .polish, entry.isCleanCompletion,
@@ -356,13 +366,18 @@ public final class HistoryStore: Sendable {
         POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
 
-    private func loadFromDisk(decoder: JSONDecoder) throws -> [HistoryEntry] {
+    private func loadFromDisk(decoder: JSONDecoder, onUnreadable: (Data) -> Void = { _ in }) throws -> [HistoryEntry] {
         let data: Data
         do { data = try Data(contentsOf: fileURL) }
         catch CocoaError.fileReadNoSuchFile { return [] }
         // Decode per line: a damaged record (even invalid UTF-8) must not hide its neighbours.
         return data.split(separator: 0x0A).compactMap { line in
-            guard var entry = try? decoder.decode(HistoryEntry.self, from: Data(line)) else { return nil }
+            // JSONDecoder can skip malformed UTF-8 in fields unknown to this version.
+            guard String(data: line, encoding: .utf8) != nil,
+                  var entry = try? decoder.decode(HistoryEntry.self, from: line) else {
+                if !isBlank(line) { onUnreadable(line) }
+                return nil
+            }
             // Older raw drafts stored WAV close failures only in errorMessage.
             if entry.status == .rawSaved, entry.audioWarning == nil,
                let error = entry.errorMessage, error != entry.asrWarning {
@@ -372,15 +387,45 @@ public final class HistoryStore: Sendable {
         }.sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func saveToDiskLocked(_ next: [HistoryEntry], isConditionalUpdate: Bool, encoder: JSONEncoder) throws {
-        var data = Data()
-        for entry in next {
-            data.append(try encoder.encode(entry))
-            data.append(0x0A)
+    private func isBlank(_ line: Data) -> Bool {
+        String(data: line, encoding: .utf8)?.allSatisfy(\.isWhitespace) == true
+    }
+
+    // The sibling flock covers both files. Never replace the main history before recovery bytes are safe.
+    private func archiveUnreadableLocked(_ lines: [Data], limit: Int) throws {
+        let archive = fileURL.deletingPathExtension().appendingPathExtension("unreadable.jsonl")
+        var previous: [Data] = []
+        var info = stat()
+        if lstat(archive.path, &info) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFREG else { throw CocoaError(.fileWriteInvalidFileName) }
+            let fd = open(archive.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw posixError() }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            let data = try handle.readToEnd() ?? Data()
+            try handle.close()
+            previous = data.split(separator: 0x0A).filter { !isBlank($0) }
+        } else if errno != ENOENT {
+            throw posixError()
         }
+        // A prior commit may have published this batch but not yet replaced the main history.
+        let batch = Array(lines.suffix(limit))
+        if previous.count >= batch.count && Array(previous.suffix(batch.count)) == batch {
+            if previous.count <= limit { return }
+        } else {
+            previous.append(contentsOf: batch)
+        }
+        var merged = Data()
+        for line in previous.suffix(limit) {
+            merged.append(line)
+            merged.append(0x0A)
+        }
+        try writePrivateLocked(merged, to: archive, isConditionalUpdate: false)
+    }
+
+    private func writePrivateLocked(_ data: Data, to destination: URL, isConditionalUpdate: Bool) throws {
         // Apply permissions before publishing. A failure must not leave a new snapshot pointing
         // at a WAV that the caller will move back to its previous directory.
-        let temp = fileURL.appendingPathExtension(UUID().uuidString)
+        let temp = destination.appendingPathExtension(UUID().uuidString)
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixError() }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -390,7 +435,7 @@ public final class HistoryStore: Sendable {
         try handle.synchronize()
         try handle.close()
         if isConditionalUpdate { try Task.checkCancellation() }
-        guard rename(temp.path, fileURL.path) == 0 else { throw posixError() }
+        guard rename(temp.path, destination.path) == 0 else { throw posixError() }
     }
 
     private func pruneOldRecordingsLocked(entries: [HistoryEntry], keepRecordings: Int, activeAudioPaths: Set<String>) {

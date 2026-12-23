@@ -18,6 +18,13 @@ trap 'rm -rf "$run_dir"' EXIT
 export ECHO_CONFIG_DIR="$run_dir/config"
 mkdir -m 700 "$ECHO_CONFIG_DIR"
 
+checker=scripts/lib/coverage_check.py
+/usr/bin/python3 "$checker" --list-nul > "$run_dir/sources.nul"
+sources=()
+while IFS= read -r -d '' file; do
+    sources+=("$file")
+done < "$run_dir/sources.nul"
+
 swift build --scratch-path "$scratch" --product echo-tests \
     -Xswiftc -profile-generate -Xswiftc -profile-coverage-mapping
 bin_dir="$(swift build --scratch-path "$scratch" --product echo-tests --show-bin-path)"
@@ -28,7 +35,6 @@ LLVM_PROFILE_FILE="$run_dir/tests-%p.profraw" "$tests"
 profile="$run_dir/tests.profdata"
 xcrun llvm-profdata merge -sparse "$run_dir"/*.profraw -o "$profile"
 
-sources=(Sources/EchoCore/*.swift)
 xcrun llvm-cov report "$tests" -instr-profile="$profile" "${sources[@]}"
 xcrun llvm-cov export "$tests" -instr-profile="$profile" --summary-only "${sources[@]}" > "$run_dir/summary.json"
 if [[ $html == true ]]; then
@@ -37,53 +43,4 @@ if [[ $html == true ]]; then
     echo "HTML: $scratch/html/index.html"
 fi
 
-/usr/bin/python3 - "$run_dir/summary.json" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-limits = {"lines": 90, "functions": 88, "regions": 85}
-expected = {p.resolve() for p in Path("Sources/EchoCore").glob("*.swift")}
-if not expected:
-    sys.exit("FAIL: no Swift files in Sources/EchoCore")
-files = {}
-errors = []
-for group in json.loads(Path(sys.argv[1]).read_text())["data"]:
-    for item in group["files"]:
-        path = Path(item["filename"]).resolve()
-        if path not in expected:
-            continue
-        if path in files:
-            errors.append(f"{path.name}: duplicate coverage entry")
-        files[path] = item["summary"]
-
-totals = {metric: [0, 0] for metric in limits}
-for path in sorted(expected):
-    if path not in files:
-        errors.append(f"{path.name}: missing coverage entry")
-        continue
-    for metric in limits:
-        counts = files[path].get(metric, {})
-        count, covered = counts.get("count", 0), counts.get("covered", -1)
-        if count <= 0 or not 0 <= covered <= count:
-            errors.append(f"{path.name}: invalid {metric} coverage {covered}/{count}")
-            continue
-        totals[metric][0] += covered
-        totals[metric][1] += count
-        if metric == "lines" and covered * 100 < 80 * count:
-            errors.append(f"{path.name}: Lines {covered}/{count} ({covered/count:.2%}) < 80%")
-
-print(f"EchoCore: {len(files)}/{len(expected)} files; minimum per-file Lines: 80%")
-for metric, limit in limits.items():
-    covered, count = totals[metric]
-    label = metric.capitalize()
-    if count == 0:
-        errors.append(f"{label}: no measurable coverage")
-        continue
-    print(f"{label}: {covered}/{count} = {covered/count:.2%} (required >= {limit}%)")
-    if covered * 100 < limit * count:
-        errors.append(f"{label}: {covered}/{count} below {limit}%")
-if errors:
-    sys.exit("\n".join("FAIL: " + reason for reason in errors))
-print("Coverage gates passed.")
-PY
+/usr/bin/python3 "$checker" --check "$run_dir/summary.json" "${sources[@]}"

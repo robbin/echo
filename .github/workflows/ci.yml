@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
@@ -23,6 +24,8 @@ jobs:
           sw_vers
           swift --version
           xcrun llvm-cov --version
+          python3 --version
+          bash --version | head -n 1
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -44,10 +47,12 @@ jobs:
       - name: Check shell script syntax
         run: |
           for script in scripts/install.sh scripts/build-app.sh scripts/test-coverage.sh scripts/sync-config.sh; do
-            bash -n "$script"
+            bash -n "$script" || exit 1
           done
-      - name: Verify EchoCore architecture & documentation links
+      - name: Verify architecture, package contract & documentation links
         run: python3 -m unittest Tests/test_architecture.py
+      - name: Verify script helpers and build safeguards
+        run: python3 -m unittest Tests/test_scripts.py
       - name: Test EchoCore and enforce coverage
         run: ./scripts/test-coverage.sh
       - name: Test isolated benchmark

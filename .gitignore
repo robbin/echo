@@ -9,6 +9,8 @@ config.json
 *.wav
 *.pcm
 *.ogg
+*.m4a
+*.mp3
 *.jsonl
 *.db
 

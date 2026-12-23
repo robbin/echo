@@ -56,14 +56,10 @@ mkdir -p "$INSTALL_DIR"
 INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 INSTALL_APP="${INSTALL_DIR%/}/${APP_NAME}.app"
 cd "$ROOT_DIR"
-if [[ "$INSTALL_DIR" -ef "$ROOT_DIR/build" || -L "$INSTALL_APP" ]]; then
-  echo "Error: refuse to install over the build output or a symlink: $INSTALL_APP" >&2
-  exit 1
-fi
-if [[ -e "$INSTALL_APP" && ! -x "$INSTALL_APP/Contents/MacOS/$APP_NAME" ]]; then
-  echo "Error: target is not an Echo application: $INSTALL_APP" >&2
-  exit 1
-fi
+validate_target() {
+  python3 "$ROOT_DIR/scripts/lib/script_helpers.py" validate-install-target -- "$ROOT_DIR" "$INSTALL_DIR" "$INSTALL_APP"
+}
+validate_target
 
 if [[ "$SKIP_TESTS" == false ]]; then
   echo "==> Running unit tests..."
@@ -79,6 +75,7 @@ trap 'exit 1' HUP INT TERM
 STAGED_APP="$STAGING_DIR/${APP_NAME}.app"
 ditto "$ROOT_DIR/build/${APP_NAME}.app" "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
+validate_target
 
 # Match the installed path, not just the process name or bundle ID: --dest may
 # select a different copy. terminate() requests normal AppKit termination.
