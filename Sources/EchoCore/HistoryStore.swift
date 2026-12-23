@@ -277,6 +277,7 @@ public final class HistoryStore: Sendable {
                 data.append(0x0A)
             }
             if !unreadable.isEmpty {
+                if original != nil { try Task.checkCancellation() }
                 try archiveUnreadableLocked(unreadable, limit: limit)
             }
             try writePrivateLocked(data, to: fileURL, isConditionalUpdate: original != nil)
@@ -406,8 +407,15 @@ public final class HistoryStore: Sendable {
         } else if errno != ENOENT {
             throw posixError()
         }
+        // A prior commit may have published this batch but not yet replaced the main history.
+        let batch = Array(lines.suffix(limit))
+        if previous.count >= batch.count && Array(previous.suffix(batch.count)) == batch {
+            if previous.count <= limit { return }
+        } else {
+            previous.append(contentsOf: batch)
+        }
         var merged = Data()
-        for line in (previous + lines).suffix(limit) {
+        for line in previous.suffix(limit) {
             merged.append(line)
             merged.append(0x0A)
         }

@@ -320,6 +320,42 @@ extension TestRunner {
             try expect(try Data(contentsOf: archive) == Data("broken-2\nbroken-3\n".utf8), "wrong recovery order or cap")
         }
 
+        for (limit, batch) in [(2, "B\n"), (3, "B\nC\n")] {
+            await runTest("historyRecoveryRetriesPublishedBatchLimit\(limit)") {
+                let dir = root.appendingPathComponent("history-retry-\(limit)")
+                let file = dir.appendingPathComponent("entries.jsonl")
+                let archive = dir.appendingPathComponent("entries.unreadable.jsonl")
+                let fm = FileManager.default
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                // Simulate interruption after the archive rename but before the history rename.
+                let published = Data(("A\n" + batch).utf8)
+                try published.write(to: archive)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: archive.path)
+                let inode = try fm.attributesOfItem(atPath: archive.path)[.systemFileNumber] as? NSNumber
+                try Data(batch.utf8).write(to: file)
+                func open() -> HistoryStore { HistoryStore(fileURL: file, recordingsDir: dir, limit: limit) }
+                let entry = HistoryEntry(rawText: "新稿")
+                try open().upsert(entry)
+                try expect(try Data(contentsOf: archive) == published, "retry evicted earlier recovery data")
+                let attrs = try fm.attributesOfItem(atPath: archive.path)
+                try expect(attrs[.posixPermissions] as? Int == 0o600, "retry changed recovery permissions")
+                try expect(inode != nil && attrs[.systemFileNumber] as? NSNumber == inode, "retry rewrote archive")
+                try expect(try Data(contentsOf: file).split(separator: 0x0A).count == 1, "bad rows left after retry")
+                let store = open()
+                try expect(store.recent().map(\.id) == [entry.id], "retry lost new history entry")
+
+                try (Data(contentsOf: file) + Data("D\n".utf8)).write(to: file)
+                try store.commit(entry, replacing: entry)
+                try expect(try Data(contentsOf: archive) == Data((batch + "D\n").utf8), "new bad row not appended")
+                if limit == 3 {
+                    store.updateRetention(limit: 2, keepRecordings: 0)
+                    try (Data(contentsOf: file) + Data("D\n".utf8)).write(to: file)
+                    try store.upsert(entry)
+                    try expect(try Data(contentsOf: archive) == Data("C\nD\n".utf8), "retry ignored reduced limit")
+                }
+            }
+        }
+
         await runTest("historyUnsafeRecoveryTargetRollsBackPromotion") {
             let fm = FileManager.default
             for kind in ["symlink", "directory"] {
