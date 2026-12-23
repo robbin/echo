@@ -5,6 +5,26 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 
 ## [Unreleased]
 
+### Added
+
+- Added offline checks for the exact SwiftPM target graph, Swift 6 settings, Core and CLI imports, documentation links, script helpers and build failure handling. CI now also runs on `v*` tag pushes and reports Python and Bash versions.
+- Added `ECHO_FFMPEG_BIN` for sample conversion. Without an override, benchmarks check `PATH` before the Homebrew fallback. Invalid overrides and missing FFmpeg are reported explicitly; raw PCM needs no converter.
+
+### Changed
+
+- Unified local, PR and CI verification steps, including a separate syntax check for each shell script. Documented Python 3.9+, source-only distribution, signature verification and rollback.
+- Clarified what ASR and LLM providers receive, the limits on recent context, clipboard manager behavior and private recovery files. Added M4A and MP3 samples to Git ignore rules.
+
+### Fixed
+
+- Scan nested Swift sources consistently and reject unsafe symlinks. Import checks now handle comments, strings, attributes and multiple declarations per line. Coverage checks use one recursive source list and distinguish same-named files in different directories.
+- Preserve unreadable history rows, including invalid UTF-8 and unknown statuses, before rewriting history. The private `entries.unreadable.jsonl` archive follows the history limit. Archive failure leaves the original history intact and rolls back recording moves.
+
+### Security
+
+- Validate build paths and metadata before compilation. Generate and check the plist in private staging, sign and strictly verify the bundle, then publish it atomically. Installation checks the identity of an existing Echo app before replacing it.
+- Reject unsafe sync targets and malformed UTF-8, JSON or configuration sections before replacement. If a sync stops partway through, report which files were replaced and which remain.
+
 ## [2.0.0] - 2026-12-22
 
 ### Added
