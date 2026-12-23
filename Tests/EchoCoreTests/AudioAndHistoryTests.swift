@@ -279,6 +279,83 @@ extension TestRunner {
             try expect(reopened.recent().map(\.id) == [entry.id], "damaged lines hid valid history")
         }
 
+        await runTest("historyArchivesUnreadableBytesOnlyOnRewrite") {
+            let dir = root.appendingPathComponent("history-recovery")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            let archive = dir.appendingPathComponent("entries.unreadable.jsonl")
+            func open() -> HistoryStore { HistoryStore(fileURL: file, recordingsDir: dir) }
+            try open().upsert(HistoryEntry(id: "old", createdAt: Date(timeIntervalSince1970: 100), rawText: "旧稿"))
+            let valid = try Data(contentsOf: file)
+            let future = #"{"id":"future","createdAt":"2026-01-01T00:00:00Z","durationSeconds":1,"rawText":"未来","status":"future_status"}"#
+            let broken = Data(" {bad JSON} \r\n".utf8) + Data([0xff, 0x80, 0x0A])
+            var corruptField = Data(valid.dropLast(2)) // Remove the closing brace and newline.
+            corruptField.append(Data(",\"unknown\":\"".utf8))
+            corruptField.append(0xff)
+            corruptField.append(Data("\"}\n".utf8))
+            let input = broken + valid + corruptField + Data((" \t\r\n\n" + future).utf8)
+            try input.write(to: file)
+            let store = open()
+            try expect(store.recent().map(\.id) == ["old"], "valid entry hidden by damaged lines")
+            try expect(!FileManager.default.fileExists(atPath: archive.path), "read unexpectedly created archive")
+            try expect(try Data(contentsOf: file) == input, "read modified original bytes")
+            try store.upsert(HistoryEntry(id: "new", rawText: "新稿"))
+            let expected = broken + corruptField + Data((future + "\n").utf8)
+            try expect(try Data(contentsOf: archive) == expected, "lost or normalized recovery bytes")
+            let mode = try FileManager.default.attributesOfItem(atPath: archive.path)[.posixPermissions] as? Int
+            try expect(mode == 0o600, "recovery file must be private")
+            try expect(try Data(contentsOf: file).split(separator: 0x0A).count == 2, "invalid rows left in history")
+            try expect(open().recent().map(\.id) == ["new", "old"], "valid entries lost on reopen")
+        }
+
+        await runTest("historyRecoveryKeepsLatestRowsAcrossLockedReloads") {
+            let dir = root.appendingPathComponent("history-recovery-limit")
+            let file = dir.appendingPathComponent("entries.jsonl")
+            let archive = dir.appendingPathComponent("entries.unreadable.jsonl")
+            let store = HistoryStore(fileURL: file, recordingsDir: dir, limit: 2)
+            try store.upsert(HistoryEntry(rawText: "原文"))
+            for i in 1...3 {
+                try (Data(contentsOf: file) + Data("broken-\(i)\n".utf8)).write(to: file)
+                try store.upsert(HistoryEntry(rawText: "新增"))
+            }
+            try expect(try Data(contentsOf: archive) == Data("broken-2\nbroken-3\n".utf8), "wrong recovery order or cap")
+        }
+
+        await runTest("historyUnsafeRecoveryTargetRollsBackPromotion") {
+            let fm = FileManager.default
+            for kind in ["symlink", "directory"] {
+                let dir = root.appendingPathComponent("history-unsafe-" + kind)
+                let pending = dir.appendingPathComponent("pending")
+                try fm.createDirectory(at: pending, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent("entries.jsonl")
+                let archive = dir.appendingPathComponent("entries.unreadable.jsonl")
+                let sentinel = dir.appendingPathComponent("untouched")
+                try Data([1]).write(to: sentinel)
+                if kind == "symlink" {
+                    try fm.createSymbolicLink(at: archive, withDestinationURL: sentinel)
+                } else {
+                    try fm.createDirectory(at: archive, withIntermediateDirectories: false)
+                }
+                let wav = pending.appendingPathComponent("draft.wav")
+                try Data([7, 8]).write(to: wav)
+                let store = HistoryStore(fileURL: file, recordingsDir: dir)
+                var entry = HistoryEntry(id: "draft", rawText: "原文", audioPath: wav.path)
+                try store.upsert(entry)
+                let input = try Data(contentsOf: file) + Data([0xff, 0x0A])
+                try input.write(to: file)
+                entry.status = .completed
+                do {
+                    try store.commit(entry)
+                    throw TestFailure(description: "accepted unsafe recovery target")
+                } catch CocoaError.fileWriteInvalidFileName {}
+                try expect(try Data(contentsOf: file) == input, "history overwritten after recovery failure")
+                try expect(try Data(contentsOf: sentinel) == Data([1]), "wrote through recovery link")
+                try expect(try Data(contentsOf: wav) == Data([7, 8]), "failed to roll back WAV")
+                try expect(!fm.fileExists(atPath: dir.appendingPathComponent("draft.wav").path), "left promoted WAV")
+                try expect(!fm.fileExists(atPath: pending.appendingPathComponent(".promoting").path), "stale marker")
+                try expect(store.recent().first?.status == .rawSaved, "published failed commit")
+            }
+        }
+
         await runTest("historyPagesClampCountsAndRetainSnapshots") {
             let dir = root.appendingPathComponent("pages")
             let store = HistoryStore(fileURL: dir.appendingPathComponent("entries.jsonl"), recordingsDir: dir)
