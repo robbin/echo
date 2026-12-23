@@ -5,6 +5,8 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-23
+
 ### Added
 
 - Added offline checks for the exact SwiftPM target graph, Swift 6 settings, Core and CLI imports, documentation links, script helpers and build failure handling. CI now also runs on `v*` tag pushes and reports Python and Bash versions.
@@ -18,7 +20,7 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 ### Fixed
 
 - Scan nested Swift sources consistently and reject unsafe symlinks. Import checks now handle comments, strings, attributes and multiple declarations per line. Coverage checks use one recursive source list and distinguish same-named files in different directories.
-- Preserve unreadable history rows, including invalid UTF-8 and unknown statuses, before rewriting history. The private `entries.unreadable.jsonl` archive follows the history limit. Archive failure leaves the original history intact and rolls back recording moves.
+- Preserve unreadable history rows, including invalid UTF-8 and unknown statuses, before rewriting history. The private `entries.unreadable.jsonl` archive follows the history limit and stays idempotent across interrupted retries. Archive failure leaves the original history intact and rolls back recording moves.
 
 ### Security
 
@@ -153,7 +155,8 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 - Initial tagged macOS menu bar app with hotkey recording, realtime ASR, optional streaming polishing, personal vocabulary, local history and automatic paste.
 - Included local installation and one-way configuration sync scripts.
 
-[Unreleased]: https://github.com/robbin/echo/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/robbin/echo/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/robbin/echo/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/robbin/echo/compare/v1.7.0...v2.0.0
 [1.7.0]: https://github.com/robbin/echo/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/robbin/echo/compare/v1.6.1...v1.6.2
