@@ -103,6 +103,11 @@ private struct RecordingFixture: Sendable {
         )
     }
 
+    func pipeline(client: DashScopeRealtimeASR) -> RecordingPipeline {
+        RecordingPipeline(config: config, historyStore: store, asrFactory: { _, _, _, _ in client },
+                          polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
+    }
+
     func record(_ pipe: RecordingPipeline, mode: OutputMode = .polish) async throws {
         try await pipe.start(activeApp: "Echo", outputMode: mode)
         await pipe.appendAudio(pcm)
@@ -515,7 +520,96 @@ extension TestRunner {
         }
     }
 
+    private func inferencePipelineTests() async {
+        let config = ASRConfig(provider: "dashscope-inference", apiKey: "fixture")
+
+        await runTest("inferencePipelineProtectsPendingOnUncertainFirstSend") {
+            for hasText in [true, false] {
+                var f = try RecordingFixture(root)
+                f.config.asr = config
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let old = TestSocket { socket, frame in
+                    if case .run = frame { socket.event("task-started") }
+                    if case .binary = frame {
+                        if hasText { socket.result(#"{"text":"原文","stash":{"text":"草稿"}}"#) }
+                        await gate.wait()
+                    }
+                }
+                let next = TestSocket { socket, frame in
+                    if case .run = frame { socket.event("task-started") }
+                    if case .end = frame { socket.event("task-finished") }
+                }
+                let client = SocketPlan(old, next).client(config: config)
+                let pipe = f.pipeline(client: client)
+                try await f.record(pipe)
+                try await eventually("first binary send not suspended") { await gate.waiting }
+                if hasText {
+                    try await eventually("initial draft missing") { await client.currentLiveCharCount == 4 }
+                }
+                let before = await client.currentDiagnostics
+                try expect(before.sentAudioBytes == 0, "first send completed before disconnect")
+                old.disconnect()
+                try await eventually("in-flight frame not replayed") { next.frames.count == 2 }
+                await gate.open()
+                do {
+                    let completion = try await pipe.finishAndPolish(skipPolish: true)
+                    try expect(hasText && completion?.entry.asrWarning != nil, "lost reconnect warning")
+                } catch PipelineFailure.asrFailed {
+                    try expect(!hasText, "text reconnect treated as failure")
+                }
+                let result = try await client.finish()
+                let d = result.diagnostics
+                try expect(d.reconnectedAfterAudio == hasText && result.serverConfirmedFinish &&
+                           d.reconnects == 1 && d.sentAudioBytes == f.pcm.count && result.droppedAudioBytes == 0 &&
+                           next.frames == [.run(next.taskID), .binary(f.pcm), .binaryPadding, .end(next.taskID)],
+                           "retry lost head, double counted stale send or certified uncertain audio")
+                let saved = try f.diskEntry()
+                try expect(saved.rawText == (hasText ? "原文草稿" : "") && saved.status == (hasText ? .completed : .asrFailed) &&
+                           saved.errorMessage != nil && (saved.asrWarning != nil) == hasText, "incorrect persisted retry state")
+                try f.verifyAudio(saved)
+            }
+        }
+
+        await runTest("inferenceTaskFailureProtectsDraftAndRedactsHistory") {
+            for hasText in [true, false] {
+                var f = try RecordingFixture(root)
+                f.config.asr = config
+                let socket = TestSocket { socket, frame in
+                    if case .run = frame { socket.event("task-started") }
+                    if case .end(let id) = frame {
+                        if hasText { socket.result(#"{"text":"已有","stash":{"text":"草稿"}}"#) }
+                        socket.inject("""
+                        {"header":{"task_id":"\(id)","event":"task-failed","error_code":"private-code",
+                                   "error_message":"private-hotword fixture"}}
+                        """)
+                    }
+                }
+                let plan = SocketPlan(socket)
+                let client = plan.client(config: config)
+                let pipe = f.pipeline(client: client)
+                try await f.record(pipe)
+                do {
+                    let completion = try await pipe.finishAndPolish(skipPolish: true)
+                    try expect(hasText && completion?.entry.asrWarning != nil, "task failure unexpectedly succeeded")
+                } catch PipelineFailure.asrFailed(let message) {
+                    try expect(!hasText && message == "ASR 服务端报错：上游语音服务返回错误", "unsafe task failure message")
+                }
+                let saved = try f.diskEntry()
+                let d = await client.currentDiagnostics
+                try expect(saved.status == (hasText ? .completed : .asrFailed) && d.endReason == .serverError &&
+                           saved.rawText == (hasText ? "已有草稿" : "") && saved.errorMessage != nil &&
+                           (saved.asrWarning != nil) == hasText && plan.opened == 1, "server error state lost")
+                let output = try String(contentsOf: f.file, encoding: .utf8) + plan.log
+                try expect(!output.contains("private-code") && !output.contains("private-hotword") &&
+                           !output.contains("fixture") && !plan.log.contains("已有"), "private ASR data leaked")
+                try f.verifyAudio(saved)
+            }
+        }
+    }
+
     func recordingPipelineTests() async {
+        await inferencePipelineTests()
         await translationPipelineTests()
         await contextLeakPipelineTests()
         await runTest("pipelineLatencyUsesThisRecordingsASRAndLLMCounts") {
@@ -537,9 +631,15 @@ extension TestRunner {
             let recordings = root.appendingPathComponent("injected-recordings")
             let history = HistoryStore(fileURL: root.appendingPathComponent("entries.jsonl"), recordingsDir: recordings)
             let config = EchoConfig(vocabPath: root.appendingPathComponent("pipeline-vocab.txt").path)
+            let glossary = "Echo\nSwfit -> Swift"
+            try Data(glossary.utf8).write(to: config.resolvedVocabURL)
+            let receivedVocab = Flag()
             let pipeline = RecordingPipeline(
                 config: config, historyStore: history, recordingsDirectory: recordings,
-                asrFactory: { _, _, _, _ in TestASR() },
+                asrFactory: { _, vocab, _, _ in
+                    if vocab == Vocab.parse(glossary) { receivedVocab.set() }
+                    return TestASR()
+                },
                 polisherFactory: { _, _ in
                     { raw, app, _, _, _ in PolishResult(text: raw + (app ?? ""), latencyMs: 1) }
                 }
@@ -550,6 +650,7 @@ extension TestRunner {
             guard let result = try await pipeline.finishAndPolish() else {
                 throw TestFailure(description: "expected injected result")
             }
+            try expect(receivedVocab.isSet, "ASR factory did not receive the complete vocabulary")
             try expect(result.textToOutput == "离线Echo", "injected polisher was not called")
             let wav = recordings.appendingPathComponent(result.entry.id + ".wav")
             try expect(try AudioFormat.readPCM16(from: wav) == pcm, "recording directory injection failed")

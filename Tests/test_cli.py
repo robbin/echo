@@ -65,7 +65,9 @@ class CLITests(unittest.TestCase):
         self.assertEqual(self.invoke("polish", "--translate", "--unknown", "好").returncode, 2)
         self.assertEqual(self.invoke("polish", "--translate", "--app").returncode, 2)
 
-    def invoke_local_llm(self, status, payload, *args):
+    def invoke_local_llm(self, status, payload, *args, inference=None):
+        case = self
+        errors = []
         requests = []
         response = json.dumps(payload).encode()
 
@@ -74,7 +76,13 @@ class CLITests(unittest.TestCase):
                 pass
 
             def do_GET(self):
-                # Minimal loopback ASR: one unfragmented text frame per protocol event.
+                try:
+                    self.websocket()
+                except Exception as error:
+                    # Propagate failed frame assertions out of the server thread.
+                    errors.append(error)
+
+            def websocket(self):
                 self.connection.settimeout(5)
                 key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
                 self.protocol_version = "HTTP/1.1"
@@ -84,26 +92,43 @@ class CLITests(unittest.TestCase):
                 self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key.encode()).digest()).decode())
                 self.end_headers()
 
-                def send(event, **fields):
-                    data = json.dumps({"type": event, **fields}).encode()
-                    self.wfile.write(bytes([0x81, len(data)]) + data)
+                def send(message):
+                    data = json.dumps(message).encode()
+                    length = bytes([len(data)]) if len(data) < 126 else b"\x7e" + len(data).to_bytes(2, "big")
+                    self.wfile.write(b"\x81" + length + data)
 
-                send("session.created")
-                while True:
-                    header = self.rfile.read(2)
-                    if not header or header[0] != 0x81:
-                        return
-                    size = header[1] & 127
-                    if size == 126:
-                        size = int.from_bytes(self.rfile.read(2), "big")
+                def receive():
+                    opcode, length = self.rfile.read(2)
+                    case.assertIn(opcode, (0x81, 0x82))
+                    case.assertTrue(length & 128, "client frame must be masked")
+                    size = length & 127
+                    if size >= 126:
+                        size = int.from_bytes(self.rfile.read(2 if size == 126 else 8), "big")
+                    case.assertLessEqual(size, 1_000_000)
                     mask = self.rfile.read(4)
-                    data = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size)))
+                    data = self.rfile.read(size)
+                    case.assertEqual(len(data), size)
+                    return opcode, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+                if inference is not None:
+                    case.assertEqual(self.path, "/api-ws/v1/inference")
+                    case.assertNotIn("OpenAI-Beta", self.headers)
+                    case.assertEqual(self.headers["Authorization"], "Bearer offline-fixture")
+                    inference(receive, send)
+                    return
+
+                case.assertEqual(self.path, "/asr")
+                case.assertEqual(self.headers["OpenAI-Beta"], "realtime=v1")
+                send({"type": "session.created"})
+                while True:
+                    opcode, data = receive()
+                    case.assertEqual(opcode, 0x81)
                     event = json.loads(data)["type"]
                     if event == "session.update":
-                        send("session.updated")
+                        send({"type": "session.updated"})
                     elif event == "session.finish":
-                        send("conversation.item.input_audio_transcription.completed", transcript="sample speech")
-                        send("session.finished")
+                        send({"type": "conversation.item.input_audio_transcription.completed", "transcript": "sample speech"})
+                        send({"type": "session.finished"})
                         return
 
             def do_POST(self):
@@ -117,7 +142,11 @@ class CLITests(unittest.TestCase):
         with HTTPServer(("127.0.0.1", 0), Fixture) as server:
             self.env.update(NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
             self.config["llm"].update(apiKey="local-fixture", baseUrl=f"http://127.0.0.1:{server.server_port}/v1")
-            self.config["asr"] = {"endpoint": f"ws://127.0.0.1:{server.server_port}/asr"}
+            address = f"ws://127.0.0.1:{server.server_port}"
+            if inference is None:
+                self.config["asr"] = {"endpoint": address + "/asr"}
+            else:
+                self.config["asr"]["endpoint"] = address + "/api-ws/v1/inference"
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
             try:
@@ -125,6 +154,8 @@ class CLITests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+        if errors:
+            raise errors[0]
         return result, requests
 
     def test_polish_and_translation_send_independent_efforts(self):
@@ -177,6 +208,92 @@ class CLITests(unittest.TestCase):
                         self.assertTrue(user.startswith(prefix + expected + "\n"))
                     else:
                         self.assertNotIn(prefix, user)
+
+    def test_inference_replay_duplex_frames_hotwords_and_safe_errors(self):
+        sample = self.root / "inference.pcm"
+        pcm = bytes(range(256)) * 25 + b"\x01\x02"
+        sample.write_bytes(pcm)
+        vocab = self.config_dir / "vocab.txt"
+        vocab.write_text("Echo\necho\nSwfit -> Swift\n私有热词\n", encoding="utf-8")
+        self.config["vocabPath"] = str(vocab)
+        self.config["asr"] = {"model": " qwen-audio-4-asr-streaming ", "vadSilenceMs": 1234}
+
+        def exchange(receive, send):
+            opcode, data = receive()
+            self.assertEqual(opcode, 0x81)
+            request = json.loads(data)
+            task_id = request["header"]["task_id"]
+            self.assertRegex(task_id, r"^[0-9a-f]{32}$")
+            self.assertEqual(request, {
+                "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
+                "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
+                            "model": "qwen-audio-4-asr-streaming", "input": {},
+                            "parameters": {"format": "pcm", "sample_rate": 16000, "max_sentence_silence": 1234,
+                                           "disfluency_removal_enabled": False,
+                                           "vocabulary": {"Echo": 4, "Swift": 4, "私有热词": 4}}}
+            })
+            self.assertIs(request["payload"]["parameters"]["disfluency_removal_enabled"], False)
+            send({"header": {"event": "task-started", "task_id": task_id}})
+            for offset in range(0, len(pcm), 3200):
+                self.assertEqual(receive(), (0x82, pcm[offset:offset + 3200]))
+            self.assertEqual(receive(), (0x82, bytes(32000 * 320 // 1000)))
+            opcode, data = receive()
+            self.assertEqual(opcode, 0x81)
+            self.assertEqual(json.loads(data), {
+                "header": {"action": "finish-task", "task_id": task_id, "streaming": "duplex"},
+                "payload": {"input": {}}
+            })
+            if fail:
+                send({"header": {"event": "task-failed", "task_id": task_id, "error_code": "private-code",
+                                 "error_message": "private-body 私有热词 offline-fixture"}})
+            else:
+                send({"header": {"event": "result-generated", "task_id": task_id},
+                      "payload": {"output": {"sentence": {"sentence_end": True, "text": "回环转写完成。"}}}})
+                send({"header": {"event": "task-finished", "task_id": task_id}})
+            completed.append(task_id)
+
+        completed = []
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                result, requests = self.invoke_local_llm(200, {}, "replay", "--fast", "--verbose", "--no-polish",
+                                                         sample, inference=exchange)
+                self.assertEqual(result.returncode, int(fail), result.stderr)
+                self.assertEqual(requests, [])
+                self.assertEqual(len(completed), 1 + int(fail))
+                for secret in ("私有热词", "Swfit", "offline-fixture", "private-code", "private-body", completed[-1]):
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+                if fail:
+                    self.assertIn("上游语音服务返回错误", result.stderr)
+                else:
+                    self.assertIn("回环转写完成。", result.stdout)
+                    self.assertNotIn("识别告警", result.stdout)
+                    logs = [line for line in result.stdout.splitlines() if line.startswith("[ws]")]
+                    for event in ("-> run-task", "<- task-started", "-> finish-task", "<- task-finished"):
+                        self.assertIn("[ws] " + event, logs)
+                    self.assertNotIn("回环转写完成", "\n".join(logs))
+                self.assertFalse((self.config_dir / "history").exists())
+
+    def test_doctor_inference_model_single_line_and_credential_safety(self):
+        self.config["asr"] = {"provider": "dashscope-inference",
+                              "endpoint": "wss://example.invalid/asr?token=hidden-query"}
+        for model, expected in [
+            (" qwen-audio-4-asr-streaming ", "qwen-audio-4-asr-streaming"),
+            ("first\nsecond\u2028third\x1btest", "first second third test"),
+            ("\t \n", "未配置"), ("x" * 150, "x" * 99 + "…"),
+            ("offline-fixture", "***"), ("wss://example.invalid/?token=hidden-query", "***")
+        ]:
+            with self.subTest(model=model):
+                self.config["asr"]["model"] = model
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                line = "ASR 节点：wss://example.invalid/asr · 协议 dashscope-inference · 模型 " + expected
+                self.assertIn(line, result.stdout.splitlines())
+                for secret in ("hidden-query", "offline-fixture", "\x1b"):
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+        self.config["asr"]["provider"] = "private-provider"
+        result = self.invoke("doctor")
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("private-provider", result.stderr + result.stdout)
 
     def test_replay_keeps_silence_past_app_timeout_and_trailing_audio(self):
         self.config["silenceAutoStopSeconds"] = 20
@@ -298,7 +415,8 @@ class CLITests(unittest.TestCase):
         result = self.invoke("doctor")
         self.assertEqual(result.returncode, 0)
         self.assertIn("ASR Key：已配置", result.stdout)
-        self.assertIn("ASR 节点：wss://dashscope.aliyuncs.com/api-ws/v1/realtime", result.stdout)
+        self.assertIn("ASR 节点：wss://dashscope.aliyuncs.com/api-ws/v1/realtime · 协议 dashscope-realtime "
+                      "· 模型 qwen3-asr-flash-realtime", result.stdout)
         self.assertIn("Option+R", result.stdout)
         self.assertNotIn("offline-fixture", result.stdout + result.stderr)
         self.assertNotIn("?model=", result.stdout)

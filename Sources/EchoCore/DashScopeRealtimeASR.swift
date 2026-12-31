@@ -24,6 +24,10 @@ private final class URLSessionRealtimeWebSocketTask: RealtimeWebSocketTask {
         try await task.send(.string(text))
     }
 
+    func sendData(_ data: Data) async throws {
+        try await task.send(.data(data))
+    }
+
     func receiveText() async throws -> String {
         while true {
             switch try await task.receive() {
@@ -43,7 +47,7 @@ private final class URLSessionRealtimeWebSocketTask: RealtimeWebSocketTask {
     }
 }
 
-/// Streaming client for Alibaba Cloud DashScope `qwen3-asr-flash-realtime` with auto-reconnect.
+/// DashScope realtime and inference share one ordered queue and one stop budget across reconnects.
 public actor DashScopeRealtimeASR {
     private static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -55,7 +59,9 @@ public actor DashScopeRealtimeASR {
     }()
 
     private let config: ASRConfig
+    private let usesInference: Bool
     private let corpusText: String
+    private let hotwords: [String: Int]
     private let webSocketFactory: @Sendable (URLRequest) -> any RealtimeWebSocketTask
     private let handshakeFallbackDelayMs: UInt64
     private let updateConfirmTimeoutMs: UInt64
@@ -79,6 +85,7 @@ public actor DashScopeRealtimeASR {
     private var resumedAt = ContinuousClock.now
     private var finishSentAt: ContinuousClock.Instant?
     private var connectionGeneration = 0
+    private var activeTaskID: String?
     private var request: URLRequest?
     private var socketTask: (any RealtimeWebSocketTask)?
     private var receiveLoopTask: Task<Void, Never>?
@@ -90,7 +97,7 @@ public actor DashScopeRealtimeASR {
     private var sendWatchdogTask: Task<Void, Never>?
     private var updateAcknowledged = false
     private var accumulator = TranscriptAccumulator()
-    private var lastServerError: ASRError?
+    private var lastASRError: ASRError?
     private var encounteredTransportError = false
 
     private var outboundQueue: [Data] = []
@@ -109,11 +116,12 @@ public actor DashScopeRealtimeASR {
     public init(
         config: ASRConfig,
         corpusText: String,
+        hotwords: [String: Int] = [:],
         onUpdate: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil
     ) {
         self.init(
-            config: config, corpusText: corpusText, onUpdate: onUpdate, onLog: onLog,
+            config: config, corpusText: corpusText, hotwords: hotwords, onUpdate: onUpdate, onLog: onLog,
             webSocketFactory: nil
         )
     }
@@ -121,6 +129,7 @@ public actor DashScopeRealtimeASR {
     package init(
         config: ASRConfig,
         corpusText: String,
+        hotwords: [String: Int] = [:],
         onUpdate: (@Sendable (String) -> Void)? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         webSocketFactory: (@Sendable (URLRequest) -> any RealtimeWebSocketTask)?,
@@ -133,7 +142,9 @@ public actor DashScopeRealtimeASR {
         onDiagnostics: (@Sendable (ASRDiagnostics) -> Void)? = nil
     ) {
         self.config = config
+        self.usesInference = config.resolvedProvider == .dashscopeInference
         self.corpusText = corpusText
+        self.hotwords = hotwords
         self.webSocketFactory = webSocketFactory ?? {
             URLSessionRealtimeWebSocketTask(Self.sharedSession.webSocketTask(with: $0))
         }
@@ -151,6 +162,10 @@ public actor DashScopeRealtimeASR {
     public func start() async throws {
         try Task.checkCancellation()
         guard phase == .idle || phase == .cancelled || phase == .finished else { return }
+        guard let provider = config.resolvedProvider else { throw ASRError.unsupportedProvider }
+        if usesInference && config.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ASRError.missingModel
+        }
         let key = config.resolvedAPIKey()
         guard !key.isEmpty else { throw ASRError.missingAPIKey(config.apiKeyEnv) }
         guard let url = URL(string: config.endpoint, encodingInvalidCharacters: false),
@@ -164,7 +179,7 @@ public actor DashScopeRealtimeASR {
         diagnostics = ASRDiagnostics()
         startedAt = .now
         finishSentAt = nil
-        lastServerError = nil
+        lastASRError = nil
         encounteredTransportError = false
         finishStart = nil
         finishDeadline = nil
@@ -172,8 +187,10 @@ public actor DashScopeRealtimeASR {
         terminalResult = nil
         var request = URLRequest(url: url)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
-        openSocket(request)
+        if provider == .dashscopeRealtime {
+            request.setValue("realtime=v1", forHTTPHeaderField: "OpenAI-Beta")
+        }
+        try openSocket(request)
     }
 
     public var currentLiveCharCount: Int { accumulator.liveText.count }
@@ -226,7 +243,18 @@ public actor DashScopeRealtimeASR {
         return snapshot
     }
 
-    private func openSocket(_ request: URLRequest) {
+    private func openSocket(_ request: URLRequest) throws(ASRError) {
+        let taskID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        // Preflight the actual frame before starting any network work, including on retries.
+        let runTask: String?
+        do {
+            runTask = usesInference
+                ? try InferenceEventParser.buildRunTaskPayload(config: config, hotwords: hotwords, taskID: taskID)
+                : nil
+        } catch {
+            throw .invalidRequestPayload
+        }
+        activeTaskID = taskID
         connectionGeneration += 1
         let gen = connectionGeneration
         self.request = request
@@ -236,7 +264,7 @@ public actor DashScopeRealtimeASR {
         var attempt = diagnostics
         attempt.attempts += 1
         attempt.reconnects = attempt.attempts - 1
-        if attempt.sentAudioBytes > 0 { attempt.reconnectedAfterAudio = true }
+        if attempt.sentAudioBytes > 0 || !accumulator.liveText.isEmpty { attempt.reconnectedAfterAudio = true }
         attempt.openMs = nil
         diagnostics = attempt
         let socket = webSocketFactory(request)
@@ -249,16 +277,20 @@ public actor DashScopeRealtimeASR {
             while !Task.isCancelled {
                 do {
                     let text = try await socket.receiveText()
-                    guard let self, await self.handleMessage(text, generation: gen) else { return }
+                    guard let self, await self.handleMessage(text, generation: gen, taskID: taskID) else { return }
                 } catch {
                     await self?.handleDisconnect(generation: gen, code: classifyNetworkError(error))
                     return
                 }
             }
         }
-        handshakeTask = Task { [weak self, handshakeFallbackDelayMs] in
-            do { try await Task.sleep(for: .milliseconds(handshakeFallbackDelayMs)) } catch { return }
-            await self?.sendSessionUpdate(generation: gen)
+        if let runTask {
+            sendSessionUpdate(generation: gen, runTask: runTask)
+        } else {
+            handshakeTask = Task { [weak self, handshakeFallbackDelayMs] in
+                do { try await Task.sleep(for: .milliseconds(handshakeFallbackDelayMs)) } catch { return }
+                await self?.sendSessionUpdate(generation: gen)
+            }
         }
         armDeadline()
     }
@@ -273,11 +305,12 @@ public actor DashScopeRealtimeASR {
     private func watchdogExpired(generation gen: Int, audio: Bool) {
         // Cancellation is checked on the actor: the previous frame's timer may already have woken.
         guard !Task.isCancelled, isActive(gen) else { return }
-        guard audio ? phase == .ready : (phase == .connecting || phase == .updateSend) else { return }
+        let connecting = phase == .connecting || phase == .updateSend || (usesInference && phase == .awaitUpdated)
+        guard audio ? phase == .ready : connecting else { return }
         handleDisconnect(generation: gen, code: audio ? "send_timeout" : "connect_timeout")
     }
 
-    private func sendSessionUpdate(generation gen: Int) {
+    private func sendSessionUpdate(generation gen: Int, runTask: String? = nil) {
         guard isActive(gen), phase == .connecting, let socket = socketTask else { return }
         phase = .updateSend
         observeTransport()
@@ -285,7 +318,7 @@ public actor DashScopeRealtimeASR {
         updateTask = Task { [weak self, config, corpusText] in
             do {
                 try Task.checkCancellation()
-                let payload = try RealtimeEventParser.buildSessionUpdatePayload(config: config, corpusText: corpusText)
+                let payload = try runTask ?? RealtimeEventParser.buildSessionUpdatePayload(config: config, corpusText: corpusText)
                 try await socket.sendText(payload)
                 await self?.updateSent(generation: gen)
             } catch {
@@ -297,15 +330,17 @@ public actor DashScopeRealtimeASR {
     private func updateSent(generation gen: Int) {
         guard isActive(gen), phase == .updateSend else { return }
         updateTask = nil
-        connectWatchdogTask?.cancel()
-        connectWatchdogTask = nil
+        if !usesInference {
+            connectWatchdogTask?.cancel()
+            connectWatchdogTask = nil
+        }
         phase = .awaitUpdated
         observeTransport()
-        onLog?("-> session.update")
+        onLog?(usesInference ? "-> run-task" : "-> session.update")
         // A very fast server can acknowledge before sendText resumes.
         if updateAcknowledged {
             becomeReady(generation: gen)
-        } else {
+        } else if !usesInference {
             handshakeTask = Task { [weak self, updateConfirmTimeoutMs] in
                 do { try await Task.sleep(for: .milliseconds(updateConfirmTimeoutMs)) } catch { return }
                 await self?.becomeReady(generation: gen)
@@ -314,7 +349,9 @@ public actor DashScopeRealtimeASR {
     }
 
     private func becomeReady(generation gen: Int) {
-        guard isActive(gen), phase == .awaitUpdated else { return }
+        guard isActive(gen), phase == .awaitUpdated, !usesInference || updateAcknowledged else { return }
+        connectWatchdogTask?.cancel()
+        connectWatchdogTask = nil
         handshakeTask?.cancel()
         handshakeTask = nil
         phase = .ready
@@ -329,21 +366,29 @@ public actor DashScopeRealtimeASR {
     }
 
     private func startDrainIfNeeded() {
-        guard phase == .ready, drainTask == nil, let socket = socketTask,
+        guard phase == .ready, drainTask == nil, let socket = socketTask, let taskID = activeTaskID,
               !outboundQueue.isEmpty || finishStart != nil else { return }
         let gen = connectionGeneration
         drainTask = Task { [weak self] in
-            await self?.drainOutbound(on: socket, generation: gen)
+            await self?.drainOutbound(on: socket, generation: gen, taskID: taskID)
         }
     }
 
-    private func drainOutbound(on socket: any RealtimeWebSocketTask, generation gen: Int) async {
+    private func sendPCM(_ pcm: Data, on socket: any RealtimeWebSocketTask) async throws {
+        if usesInference {
+            try await socket.sendData(pcm)
+        } else {
+            try await socket.sendText(RealtimeEventParser.buildAudioAppendPayload(pcmChunk: pcm))
+        }
+    }
+
+    private func drainOutbound(on socket: any RealtimeWebSocketTask, generation gen: Int, taskID: String) async {
         guard isActive(gen), phase == .ready else { return }
         do {
             while let chunk = outboundQueue.first {
                 let head = queueHead
                 sendWatchdogTask = watchdog(until: .now + .milliseconds(sendStallTimeoutMs), generation: gen, audio: true)
-                try await socket.sendText(RealtimeEventParser.buildAudioAppendPayload(pcmChunk: chunk))
+                try await sendPCM(chunk, on: socket)
                 guard isActive(gen), phase == .ready else { return }
                 sendWatchdogTask?.cancel()
                 sendWatchdogTask = nil
@@ -363,25 +408,32 @@ public actor DashScopeRealtimeASR {
             phase = .paddingSend
             diagnostics.finishTx = .padding
             let silence = Data(repeating: 0, count: AudioFormat.bytesPerSecond * 320 / 1000)
-            try await socket.sendText(RealtimeEventParser.buildAudioAppendPayload(pcmChunk: silence))
+            try await sendPCM(silence, on: socket)
             guard isActive(gen), phase == .paddingSend else { return }
             phase = .finishSend
             diagnostics.finishTx = .sending
-            try await socket.sendText(RealtimeEventParser.buildSessionFinishPayload())
+            if usesInference {
+                onLog?("-> finish-task")
+                try await socket.sendText(InferenceEventParser.buildFinishTaskPayload(taskID: taskID))
+            } else {
+                try await socket.sendText(RealtimeEventParser.buildSessionFinishPayload())
+            }
             guard isActive(gen), phase == .finishSend else { return }
             finishSentAt = .now
             diagnostics.finishTx = .sent
             phase = .awaitFinished
             drainTask = nil
-            onLog?("-> session.finish")
+            if !usesInference { onLog?("-> session.finish") }
         } catch {
             handleDisconnect(generation: gen, code: classifyNetworkError(error))
         }
     }
 
-    private func handleMessage(_ text: String, generation gen: Int) -> Bool {
+    private func handleMessage(_ text: String, generation gen: Int, taskID: String) -> Bool {
         guard isActive(gen) else { return false }
-        let event = RealtimeEventParser.parse(jsonString: text)
+        let event = usesInference
+            ? InferenceEventParser.parse(jsonString: text, expectedTaskID: taskID)
+            : RealtimeEventParser.parse(jsonString: text)
         switch event {
         case .sessionCreated:
             diagnostics.receivedCreated = true
@@ -393,7 +445,7 @@ public actor DashScopeRealtimeASR {
                 updateAcknowledged = true
                 becomeReady(generation: gen)
             }
-            onLog?("<- session.updated")
+            onLog?(usesInference ? "<- task-started" : "<- session.updated")
         case .speechStarted:
             diagnostics.speechStartedCount += 1
         case .completed, .completedWithNext:
@@ -404,7 +456,7 @@ public actor DashScopeRealtimeASR {
             onUpdate?(accumulator.liveText)
         case .sessionFinished:
             diagnostics.receivedFinished = true
-            onLog?("<- session.finished")
+            onLog?(usesInference ? "<- task-finished" : "<- session.finished")
             guard diagnostics.finishTx == .sending || diagnostics.finishTx == .sent else {
                 diagnostics.unexpectedEarlyFinish = true
                 encounteredTransportError = true
@@ -418,14 +470,14 @@ public actor DashScopeRealtimeASR {
         case .serverError(let code, let message):
             encounteredTransportError = true
             let key = config.resolvedAPIKey()
-            lastServerError = .serverError(
+            lastASRError = .serverError(
                 code: code.map { ErrorSanitizer.redact($0, apiKey: key) },
                 message: ErrorSanitizer.redact(message, apiKey: key)
             )
             onLog?("<- ASR server error")
             terminate(.serverError)
         case .protocolError:
-            // Keep listening for valid text. A later session.finished cannot certify silence.
+            // Keep listening for valid text. A later finish cannot certify silence.
             diagnostics.protocolError = true
             encounteredTransportError = true
             onLog?("<- ASR protocol error")
@@ -470,7 +522,13 @@ public actor DashScopeRealtimeASR {
         guard isActive(gen), phase == .connecting else { return }
         reconnectTask = nil
         reconnectAt = nil
-        openSocket(request)
+        do {
+            try openSocket(request)
+        } catch {
+            lastASRError = error
+            diagnostics.protocolError = true
+            terminate(.protocolError)
+        }
     }
 
     // Install the terminal waiter before scheduling any work. No socket send is awaited by
@@ -580,8 +638,8 @@ public actor DashScopeRealtimeASR {
         // A server terminal event may arrive before the caller asks for finish.
         guard let start = finishStart else { return }
         let result: Result<ASRResult, Error>
-        if accumulator.liveText.isEmpty, let lastServerError {
-            result = .failure(lastServerError)
+        if accumulator.liveText.isEmpty, let lastASRError {
+            result = .failure(lastASRError)
         } else {
             result = .success(ASRResult(
                 transcript: accumulator.liveText,
@@ -617,6 +675,7 @@ public actor DashScopeRealtimeASR {
 
     private func teardownSocket() {
         connectionGeneration += 1
+        activeTaskID = nil
         for task in [handshakeTask, updateTask, receiveLoopTask, reconnectTask, drainTask, timeoutTask,
                      connectWatchdogTask, sendWatchdogTask] {
             task?.cancel()

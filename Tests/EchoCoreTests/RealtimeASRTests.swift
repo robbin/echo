@@ -1,13 +1,24 @@
 import EchoCore
 import Foundation
 
-private enum SentFrame: Equatable, Sendable {
+enum SentFrame: Equatable, Sendable {
     case update, audio(Data), finish
+    case run(String), binary(Data), end(String)
+
+    static let binaryPadding = SentFrame.binary(Data(repeating: 0, count: 10_240))
 
     static let padding = SentFrame.audio(Data(repeating: 0, count: AudioFormat.bytesPerSecond * 320 / 1000))
 
     init(_ text: String) throws {
         let json = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+        if let header = json?["header"] as? [String: String], let id = header["task_id"] {
+            switch header["action"] {
+            case "run-task": self = .run(id)
+            case "finish-task": self = .end(id)
+            default: throw TestFailure(description: "unexpected inference action")
+            }
+            return
+        }
         switch json?["type"] as? String {
         case "session.update": self = .update
         case "session.finish": self = .finish
@@ -21,7 +32,7 @@ private enum SentFrame: Equatable, Sendable {
     }
 }
 
-private final class TestSocket: RealtimeWebSocketTask, @unchecked Sendable {
+final class TestSocket: RealtimeWebSocketTask, @unchecked Sendable {
     typealias SendHook = @Sendable (TestSocket, SentFrame) async throws -> Void
     private let messages = AsyncThrowingStream<String, Error>.makeStream()
     private let lock = NSLock()
@@ -48,9 +59,31 @@ private final class TestSocket: RealtimeWebSocketTask, @unchecked Sendable {
     func resume() { lock.withLock { didResume = true } }
 
     func sendText(_ text: String) async throws {
-        let frame = try SentFrame(text)
+        try await send(SentFrame(text))
+    }
+
+    func sendData(_ data: Data) async throws {
+        try await send(.binary(data))
+    }
+
+    private func send(_ frame: SentFrame) async throws {
         lock.withLock { sent.append(frame) }
         try await onSend(self, frame)
+    }
+
+    var taskID: String {
+        guard case .run(let id) = frames.first else { return "" }
+        return id
+    }
+
+    func event(_ name: String, id: String? = nil) {
+        inject(#"{"header":{"event":"\#(name)","task_id":"\#(id ?? taskID)"}}"#)
+    }
+
+    func result(_ sentence: String, id: String? = nil) {
+        inject("""
+        {"header":{"event":"result-generated","task_id":"\(id ?? taskID)"},"payload":{"output":{"sentence":\(sentence)}}}
+        """)
     }
 
     func receiveText() async throws -> String {
@@ -70,7 +103,7 @@ private final class TestSocket: RealtimeWebSocketTask, @unchecked Sendable {
     }
 }
 
-private final class SocketPlan: @unchecked Sendable {
+final class SocketPlan: @unchecked Sendable {
     private let lock = NSLock()
     private var sockets: [TestSocket]
     private var logs: [String] = []
@@ -78,6 +111,7 @@ private final class SocketPlan: @unchecked Sendable {
 
     init(_ sockets: TestSocket...) { self.sockets = sockets }
     var opened: Int { lock.withLock { count } }
+    var log: String { lock.withLock { logs.joined(separator: "\n") } }
     func events(_ prefix: String) -> Int { lock.withLock { logs.filter { $0.hasPrefix(prefix) }.count } }
 
     private func next() -> TestSocket {
@@ -88,7 +122,7 @@ private final class SocketPlan: @unchecked Sendable {
     }
 
     func client(
-        config: ASRConfig = ASRConfig(apiKey: "fixture"),
+        config: ASRConfig = ASRConfig(provider: "dashscope-realtime", apiKey: "fixture"),
         handshake: UInt64 = 0, confirm: UInt64 = 10_000, reconnect: UInt64 = 0,
         connect: UInt64 = 2500, stall: UInt64 = 3000, ready: Double = 4, latency: RecordingLatency? = nil
     ) -> DashScopeRealtimeASR {
@@ -104,7 +138,214 @@ private final class SocketPlan: @unchecked Sendable {
 }
 
 extension TestRunner {
+    private func inferenceTransportTests() async {
+        let config = ASRConfig(provider: "dashscope-inference", apiKey: "fixture")
+        let pcm = Data([1, 2])
+        let tail = Data([3, 4])
+
+        await runTest("inferencePreflightRejectsInvalidConfigBeforeNetworking") {
+            let plan = SocketPlan()
+            for invalid in [ASRConfig(provider: "private-provider", apiKey: "fixture"),
+                            ASRConfig(provider: config.provider, model: " \n ", apiKey: "fixture")] {
+                do {
+                    try await plan.client(config: invalid).start()
+                    throw TestFailure(description: "invalid ASR config started")
+                } catch let error as ASRError {
+                    switch error {
+                    case .unsupportedProvider: try expect(invalid.resolvedProvider == nil, "wrong provider error")
+                    case .missingModel: try expect(invalid.resolvedProvider == .dashscopeInference, "wrong model error")
+                    default: throw TestFailure(description: "wrong preflight failure")
+                    }
+                    try expect(!error.localizedDescription.contains("private"), "provider leaked")
+                }
+            }
+            try expect(plan.opened == 0 && plan.log.isEmpty, "preflight opened a socket or logged sensitive config")
+        }
+
+        await runTest("inferenceStopBeforeStartRequiresMatchingAckAndFinish") {
+            let socket = TestSocket()
+            let plan = SocketPlan(socket)
+            let client = plan.client(config: config, handshake: 10_000, confirm: 0)
+            try await client.start()
+            await client.sendAudioChunk(pcm)
+            await client.sendAudioChunk(tail)
+            let stopped = Task { try await client.finish(waitTimeoutSeconds: 2) }
+            try await eventually("did not immediately run task") {
+                plan.events("-> run-task") == 1 && plan.events("ASR finish requested") == 1
+            }
+            let id = socket.taskID
+            try expect(id.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil, "invalid task id")
+            socket.event("task-started", id: "other")
+            socket.result(#"{"text":"wrong"}"#, id: "other")
+            socket.event("task-failed", id: "other")
+            try await eventually("wrong IDs not rejected") { plan.events("<- ASR protocol error") == 3 }
+            let waiting = await client.currentDiagnostics
+            try expect(socket.frames == [.run(id)] && waiting.phase == .awaitUpdated && waiting.readyVia == .none,
+                       "stop, mismatched task or realtime fallback bypassed task-started")
+            socket.event("task-started")
+            socket.event("task-started")
+            try await eventually("finish missing") { await client.currentDiagnostics.finishTx == .sent }
+            socket.event("task-finished", id: "other")
+            try await eventually("foreign finish accepted") { plan.events("<- ASR protocol error") == 4 }
+            socket.inject("{")
+            socket.result(#"{"text":"kept","sentence_end":true}"#)
+            socket.event("task-finished")
+            let result = try await stopped.value
+            try expect(socket.frames == [.run(id), .binary(pcm), .binary(tail), .binaryPadding, .end(id)],
+                       "duplicated start, reordered PCM, wrong tail or task ID")
+            try expect(result.transcript == "kept" && result.serverConfirmedFinish && result.encounteredTransportError &&
+                       result.diagnostics.endReason == .protocolError && result.diagnostics.readyVia == .ack &&
+                       result.diagnostics.sentAudioBytes == 4 && plan.events("<- ASR protocol error") == 5,
+                       "protocol errors lost, foreign data accepted or padding counted as speech")
+        }
+
+        await runTest("inferenceFastAcksRequireSuccessfulRunSend") {
+            for fails in [false, true] {
+                let run = TestGate(), finish = TestGate()
+                defer { Task { await run.open(); await finish.open() } }
+                let socket = TestSocket { socket, frame in
+                    if case .run = frame {
+                        socket.event("task-started")
+                        await run.wait()
+                        if fails { throw URLError(.networkConnectionLost) }
+                    }
+                    if case .end = frame {
+                        socket.event("task-finished")
+                        socket.event("task-finished")
+                        await finish.wait()
+                    }
+                }
+                let retry = TestSocket()
+                let plan = SocketPlan(socket, retry)
+                let client = plan.client(config: config, confirm: 0)
+                try await client.start()
+                await client.sendAudioChunk(pcm)
+                let stop = Task { try await client.finish(waitTimeoutSeconds: 2) }
+                try await eventually("early ack not received") {
+                    plan.events("<- task-started") == 1 && plan.events("ASR finish requested") == 1
+                }
+                let d = await client.currentDiagnostics
+                try expect(d.phase == .updateSend && d.readyVia == .none && socket.frames == [.run(socket.taskID)],
+                           "early ack advanced before send completed")
+                await run.open()
+                if fails {
+                    try await eventually("failed run did not reconnect") { !retry.taskID.isEmpty }
+                    try expect(socket.frames.count == 1 && retry.taskID != socket.taskID && plan.events("ws ready") == 0,
+                               "failed send or stale ack released PCM")
+                    retry.event("task-started")
+                    try await eventually("retry didn't send finish") { retry.frames.last == .end(retry.taskID) }
+                    retry.event("task-finished")
+                }
+                let result = try await stop.value
+                let again = try await client.finish(waitTimeoutSeconds: 0)
+                let active = fails ? retry : socket
+                try expect(active.frames == [.run(active.taskID), .binary(pcm), .binaryPadding, .end(active.taskID)] &&
+                           result.serverConfirmedFinish && again.serverConfirmedFinish && plan.events("<- task-finished") == 1 &&
+                           result.reconnectCount == (fails ? 1 : 0) && !result.encounteredTransportError,
+                           "early finish lost or duplicate finish accepted")
+                if !fails {
+                    try expect(result.diagnostics.finishTx == .sending && result.diagnostics.phase == .finishSend,
+                               "did not exercise acknowledgement during send")
+                }
+            }
+        }
+
+        await runTest("inferenceConnectWatchdogRetiresOldSendAndReceive") {
+            for blockSend in [false, true] {
+                let send = TestGate(), receive = TestGate()
+                defer { Task { await send.open(); await receive.open() } }
+                let old = TestSocket(receiveGate: receive) { socket, frame in
+                    if case .run = frame {
+                        socket.result(#"{"text":"obsolete","sentence_end":true}"#)
+                        if blockSend { await send.wait() }
+                    }
+                }
+                let next = TestSocket { socket, frame in
+                    if case .run = frame { socket.event("task-started") }
+                    if case .end = frame { socket.event("task-finished") }
+                }
+                let plan = SocketPlan(old, next)
+                let client = plan.client(config: config, confirm: 0, connect: 150)
+                try await client.start()
+                await client.sendAudioChunk(pcm)
+                try await eventually("stale receive not captured") { await receive.waiting }
+                try await eventually("missing watchdog recovery") { next.frames.last == .binary(pcm) }
+                try expect(old.cancelled && old.frames == [.run(old.taskID)] && old.taskID != next.taskID,
+                           "blind readiness or reused task id")
+                await send.open()
+                await receive.open()
+                next.result(#"{"text":"live"}"#)
+                try await eventually("current result lost") { await client.currentLiveCharCount == 4 }
+                let result = try await client.finish(waitTimeoutSeconds: 1)
+                try expect(result.transcript == "live" && result.diagnostics.netError == "connect_timeout" &&
+                           result.reconnectCount == 1 && !result.encounteredTransportError && result.serverConfirmedFinish &&
+                           next.frames == [.run(next.taskID), .binary(pcm), .binaryPadding, .end(next.taskID)] &&
+                           plan.events("-> run-task") == (blockSend ? 1 : 2), "stale generation mutated retry")
+            }
+        }
+
+        await runTest("inferenceBinaryOverflowAndStashSequence") {
+            let socket = TestSocket { socket, frame in
+                if case .end = frame {
+                    socket.result(#"{"heartbeat":true}"#)
+                    socket.result(#"{"sentence_begin":true,"text":""}"#)
+                    socket.result(#"{"text":"甲","stash":{"text":"乙"}}"#)
+                    socket.result(#"{"text":"","sentence_end":true,"stash":{"text":"乙"}}"#)
+                    socket.result(#"{"text":"乙","sentence_end":true,"stash":{"text":"丙"}}"#)
+                    socket.result(#"{"text":"丙","sentence_end":true,"stash":{"sentence_id":4}}"#)
+                    socket.event("task-finished")
+                }
+            }
+            let plan = SocketPlan(socket)
+            let client = plan.client(config: config)
+            try await client.start()
+            let newest = Data(repeating: 9, count: 320_000)
+            await client.sendAudioChunk(pcm)
+            await client.sendAudioChunk(newest)
+            try await eventually("missing run") { !socket.taskID.isEmpty }
+            socket.event("task-started")
+            let result = try await client.finish(waitTimeoutSeconds: 1)
+            let d = result.diagnostics
+            try expect(socket.frames == [.run(socket.taskID), .binary(newest), .binaryPadding, .end(socket.taskID)] &&
+                       result.droppedAudioBytes == pcm.count && d.sentAudioBytes == newest.count, "wrong binary overflow accounting")
+            try expect(result.transcript == "甲乙丙" && result.segmentCount == 3 && d.completedCount == 3 &&
+                       d.speechStartedCount == 1 && !d.protocolError && result.serverConfirmedFinish &&
+                       !plan.log.contains("甲") && !plan.log.contains(socket.taskID), "bad heartbeat, draft or log isolation")
+        }
+
+        await runTest("inferenceEarlyPaddingAckAndTailSendFailures") {
+            for failure in ["early", "padding", "finish"] {
+                let gate = TestGate()
+                defer { Task { await gate.open() } }
+                let socket = TestSocket { socket, frame in
+                    if case .run = frame { socket.event("task-started") }
+                    if frame == .binaryPadding {
+                        if failure == "early" {
+                            socket.event("task-finished")
+                            await gate.wait()
+                        }
+                        if failure == "padding" { throw URLError(.networkConnectionLost) }
+                    }
+                    if case .end = frame { throw URLError(.networkConnectionLost) }
+                }
+                let plan = SocketPlan(socket)
+                let client = plan.client(config: config)
+                try await client.start()
+                await client.sendAudioChunk(pcm)
+                let result = try await client.finish(waitTimeoutSeconds: 1)
+                let d = result.diagnostics
+                try expect(!result.serverConfirmedFinish && result.encounteredTransportError && plan.opened == 1 &&
+                           d.unexpectedEarlyFinish == (failure == "early") &&
+                           d.endReason == (failure == "early" ? .unexpectedFinish : .transportError) &&
+                           d.finishTx == (failure == "early" ? .padding : .failed) &&
+                           socket.frames.last == (failure == "finish" ? .end(socket.taskID) : .binaryPadding),
+                           "early acknowledgement or tail failure incorrectly confirmed or retried")
+            }
+        }
+    }
+
     func realtimeASRTests() async {
+        await inferenceTransportTests()
         await runTest("inferenceTaskPayloads") {
             var config = ASRConfig(provider: "dashscope-inference", model: " qwen-audio-3.1-asr-flash-streaming\n",
                                    apiKey: "fixture", vadThreshold: 0.9, vadSilenceMs: 6000)
@@ -194,7 +435,8 @@ extension TestRunner {
             for json in [
                 "{}", #"{"text":null}"#, #"{"text":1}"#, #"{"heartbeat":1,"text":"x"}"#,
                 #"{"heartbeat":"true"}"#, #"{"sentence_begin":1,"text":""}"#, #"{"sentence_end":0,"text":"x"}"#,
-                #"{"text":"x","stash":"draft"}"#, #"{"text":"x","stash":{"text":false}}"#
+                #"{"text":"x","stash":"draft"}"#, #"{"text":"x","stash":{"text":false}}"#,
+                #"{"text":"x","stash":{"text":1}}"#
             ] {
                 guard case .protocolError = sentence(json) else { throw TestFailure(description: "invalid sentence accepted: \(json)") }
             }
@@ -205,6 +447,8 @@ extension TestRunner {
                 (#"{"sentence_begin":true,"text":"","stash":{"text":"b"}}"#, .partialText(text: "", stash: "b")),
                 (#"{"heartbeat":false,"text":"a","sentence_end":false,"stash":{"text":"b"}}"#, .partialText(text: "a", stash: "b")),
                 (#"{"sentence_end":true,"text":"a"}"#, .completed(transcript: "a")),
+                (#"{"text":"a","stash":{"sentence_id":2}}"#, .partialText(text: "a", stash: "")),
+                (#"{"text":"a","stash":{"text":null}}"#, .partialText(text: "a", stash: "")),
                 (#"{"sentence_end":true,"text":"","stash":{"text":""}}"#, .completed(transcript: "")),
                 (#"{"sentence_end":true,"text":"a","stash":{"text":"b"}}"#, .completedWithNext(transcript: "a", nextPartial: "b"))
             ]

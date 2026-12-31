@@ -59,6 +59,16 @@ struct EchoCLI {
         """)
     }
 
+    private static func asrModelSummary(_ model: String, apiKey: String) -> String {
+        let clean = model.components(separatedBy: CharacterSet.controlCharacters.union(.newlines))
+            .joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "未配置" }
+        // A pasted URL or credential is not a model name. Check before truncating secrets.
+        if (!apiKey.isEmpty && clean.contains(apiKey)) || clean.contains("://") || clean.contains("?") ||
+            clean.contains("@") || clean.lowercased().contains("sk-") { return "***" }
+        return clean.count > 100 ? String(clean.prefix(99)) + "…" : clean
+    }
+
     static func runDoctor() throws {
         let saved = try ConfigLoader.readIfPresent()
         let config = saved ?? EchoConfig()
@@ -69,7 +79,10 @@ struct EchoCLI {
         print("配置文件：\(EchoPaths.configFile.path)")
         if saved == nil { print("尚未创建，将使用默认配置") }
         print("词表文件：\(config.resolvedVocabURL.path)（词条 \(vocab.terms.count) 个，纠错映射 \(vocab.mappings.count) 条）")
-        print("ASR 节点：\(ErrorSanitizer.endpointSummary(config.asr.endpoint, apiKey: asrKey))")
+        let endpoint = config.asr.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未配置" : ErrorSanitizer.endpointSummary(config.asr.endpoint, apiKey: asrKey)
+        let model = asrModelSummary(config.asr.model, apiKey: asrKey)
+        print("ASR 节点：\(endpoint) · 协议 \(config.asr.provider) · 模型 \(model)")
         print("ASR Key：\(asrKey.isEmpty ? "未配置（请填 config.json asr.apiKey 或环境变量 \(config.asr.apiKeyEnv)）" : "已配置（长度 \(asrKey.count)）")")
         print("LLM 节点：\(ErrorSanitizer.endpointSummary(config.llm.baseUrl, apiKey: llmKey)) · 模型 \(config.llm.model)")
         let inheritance = config.llm.translationInheritsReasoningEffort ? "继承基础档位" : "独立档位"

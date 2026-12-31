@@ -98,7 +98,7 @@ public enum InferenceEventParser {
 
     private struct Sentence: Decodable {
         struct Stash: Decodable {
-            let text: String
+            let text: String?
         }
         let heartbeat: Bool?
         let sentence_begin: Bool?

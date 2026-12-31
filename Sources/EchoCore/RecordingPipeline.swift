@@ -81,7 +81,7 @@ package typealias PolishHandler = @Sendable (
 ) async throws -> PolishResult
 
 package typealias ASRFactory = @Sendable (
-    ASRConfig, String, (@Sendable (String) -> Void)?, (@Sendable (String) -> Void)?
+    ASRConfig, Vocab, (@Sendable (String) -> Void)?, (@Sendable (String) -> Void)?
 ) -> any RealtimeASRSession
 
 package typealias PolisherFactory = @Sendable (LLMConfig, Vocab) -> PolishHandler
@@ -159,9 +159,15 @@ public actor RecordingPipeline {
     ) {
         self.init(
             config: config, historyStore: historyStore, liveLatency: liveLatency, onLiveText: onLiveText, onLog: onLog,
-            asrFactory: {
-                DashScopeRealtimeASR(config: $0, corpusText: $1, onUpdate: $2, onLog: $3, webSocketFactory: nil,
-                                     onDiagnostics: { liveLatency?.observeASR($0) })
+            asrFactory: { config, vocab, onUpdate, onLog in
+                let provider = config.resolvedProvider
+                return DashScopeRealtimeASR(
+                    config: config,
+                    corpusText: provider == .dashscopeRealtime ? vocab.asrCorpusText() : "",
+                    hotwords: provider == .dashscopeInference ? vocab.asrHotwords() : [:],
+                    onUpdate: onUpdate, onLog: onLog, webSocketFactory: nil,
+                    onDiagnostics: { liveLatency?.observeASR($0) }
+                )
             },
             polisherFactory: Self.defaultPolisherFactory
         )
@@ -225,7 +231,7 @@ public actor RecordingPipeline {
         }
         try activeWAV.open(pending.appendingPathComponent("\(currentEntryID).wav"), makeWriter: makeWriter)
 
-        let asr = asrFactory(config.asr, vocab.asrCorpusText(), onLiveText, onLog)
+        let asr = asrFactory(config.asr, vocab, onLiveText, onLog)
         asrClient = asr
         do {
             try await asr.start()

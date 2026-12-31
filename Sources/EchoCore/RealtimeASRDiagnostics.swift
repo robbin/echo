@@ -181,6 +181,7 @@ package protocol RealtimeWebSocketTask: AnyObject, Sendable {
     var transportSnapshot: WebSocketTransportSnapshot { get }
     func resume()
     func sendText(_ text: String) async throws
+    func sendData(_ data: Data) async throws
     func receiveText() async throws -> String
     func cancel(closeCode: URLSessionWebSocketTask.CloseCode)
 }
