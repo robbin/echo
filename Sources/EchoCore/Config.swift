@@ -21,6 +21,39 @@ public enum OutputMode: String, Codable, Equatable, Sendable {
     case translateToEnglish = "translate_to_english"
 }
 
+public enum ASRProvider: String, CaseIterable, Equatable, Sendable {
+    case dashscopeInference = "dashscope-inference"
+    case dashscopeRealtime = "dashscope-realtime"
+
+    public var defaultEndpoint: String {
+        switch self {
+        case .dashscopeInference: return "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+        case .dashscopeRealtime: return "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=\(defaultModel)"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .dashscopeInference: return "qwen-audio-4-asr-streaming"
+        case .dashscopeRealtime: return "qwen3-asr-flash-realtime"
+        }
+    }
+
+    fileprivate init?(name: String) {
+        self.init(rawValue: name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    public static func inferredFromEndpoint(_ endpoint: String) -> ASRProvider? {
+        guard var path = URLComponents(string: endpoint)?.percentEncodedPath.lowercased() else { return nil }
+        while path.last == "/" { path.removeLast() }
+        switch path {
+        case "/api-ws/v1/inference": return .dashscopeInference
+        case "/api-ws/v1/realtime": return .dashscopeRealtime
+        default: return nil
+        }
+    }
+}
+
 public struct ASRConfig: Codable, Equatable, Sendable {
     public var provider: String
     public var endpoint: String
@@ -30,18 +63,25 @@ public struct ASRConfig: Codable, Equatable, Sendable {
     public var vadThreshold: Double
     public var vadSilenceMs: Int
 
+    public var resolvedProvider: ASRProvider? { ASRProvider(name: provider) }
+
+    // Existing files must not follow future changes to new-install defaults.
+    fileprivate static let legacyDefaults = ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue)
+
     public init(
-        provider: String = "dashscope-realtime",
-        endpoint: String = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
-        model: String = "qwen3-asr-flash-realtime",
+        provider: String = ASRProvider.dashscopeRealtime.rawValue,
+        endpoint: String? = nil,
+        model: String? = nil,
         apiKey: String = "",
         apiKeyEnv: String = "DASHSCOPE_API_KEY",
         vadThreshold: Double = 0.2,
         vadSilenceMs: Int = 800
     ) {
-        self.provider = provider
-        self.endpoint = endpoint
-        self.model = model
+        let resolved = ASRProvider(name: provider)
+        let defaults = resolved ?? .dashscopeRealtime
+        self.provider = resolved?.rawValue ?? provider
+        self.endpoint = endpoint ?? defaults.defaultEndpoint
+        self.model = model ?? defaults.defaultModel
         self.apiKey = apiKey
         self.apiKeyEnv = apiKeyEnv
         self.vadThreshold = vadThreshold
@@ -50,17 +90,30 @@ public struct ASRConfig: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let defaults = ASRConfig()
-        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? defaults.provider
-        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint) ?? defaults.endpoint
-        model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
-        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
-        apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv
-        vadThreshold = try c.number(.vadThreshold, default: defaults.vadThreshold,
-                                    requirement: "-1.0...1.0 范围内的有限数值") {
-            $0.isFinite && (-1.0...1.0).contains($0)
+        let defaults = Self.legacyDefaults
+        let endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
+        let provider: ASRProvider
+        if c.contains(.provider), try !c.decodeNil(forKey: .provider) {
+            guard let name = try? c.decode(String.self, forKey: .provider), let explicit = ASRProvider(name: name) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .provider, in: c, debugDescription: "asr.provider 必须是 dashscope-inference 或 dashscope-realtime"
+                )
+            }
+            provider = explicit
+        } else {
+            provider = endpoint.flatMap(ASRProvider.inferredFromEndpoint) ?? .dashscopeRealtime
         }
-        vadSilenceMs = try c.integer(.vadSilenceMs, default: defaults.vadSilenceMs, in: 200...6_000)
+        try self.init(
+            provider: provider.rawValue, endpoint: endpoint,
+            model: c.decodeIfPresent(String.self, forKey: .model),
+            apiKey: c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey,
+            apiKeyEnv: c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? defaults.apiKeyEnv,
+            vadThreshold: c.number(.vadThreshold, default: defaults.vadThreshold,
+                                   requirement: "-1.0...1.0 范围内的有限数值") {
+                $0.isFinite && (-1.0...1.0).contains($0)
+            },
+            vadSilenceMs: c.integer(.vadSilenceMs, default: defaults.vadSilenceMs, in: 200...6_000)
+        )
     }
 
     public func resolvedAPIKey(environment: [String: String] = ProcessInfo.processInfo.environment) -> String {
@@ -308,7 +361,7 @@ public struct EchoConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = EchoConfig()
-        self.asr = try c.decodeIfPresent(ASRConfig.self, forKey: .asr) ?? defaults.asr
+        self.asr = try c.decodeIfPresent(ASRConfig.self, forKey: .asr) ?? ASRConfig.legacyDefaults
         self.llm = try c.decodeIfPresent(LLMConfig.self, forKey: .llm) ?? LLMConfig.legacyDefaults
         hotkeyMode = try c.decodeIfPresent(HotkeyMode.self, forKey: .hotkeyMode) ?? defaults.hotkeyMode
         if try !c.contains(.hotkey) || c.decodeNil(forKey: .hotkey) {

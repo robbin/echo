@@ -46,6 +46,98 @@ extension TestRunner {
             try expect(Vocab().llmPromptSection(mode: .translateToEnglish).isEmpty, "empty glossary added labels")
         }
 
+        await runTest("asrHotwordsRespectSpellingAndBudgets") {
+            let parsed = Vocab.parse("Echo\n Swfit CLI -> Swift CLI\n回升 → 回声\nECHO")
+            try expect(parsed.asrHotwords() == ["Echo": 4, "Swift CLI": 4, "回声": 4],
+                       "hotwords included misheard spellings or changed default weight")
+            let direct = Vocab(terms: [" ", " Echo\n", "ECHO", "Echo", "long term", "回声", "Ａ", "tail"])
+            try expect(direct.asrHotwords(maxTerms: 2, weight: 9, maxTermLength: 4) == ["Echo": 5, "回声": 5],
+                       "duplicates, whitespace or oversized terms consumed the limit")
+            try expect(direct.asrHotwords(weight: 0, maxTotalChars: 5) == ["Echo": 1, "Ａ": 1],
+                       "total budget split a term or counted bytes instead of characters")
+            try expect(direct.asrHotwords(maxTerms: 0).isEmpty && direct.asrHotwords(maxTermLength: -1).isEmpty &&
+                       direct.asrHotwords(maxTotalChars: 0).isEmpty && Vocab().asrHotwords().isEmpty,
+                       "empty input or disabled limits produced hotwords")
+            let exact = String(repeating: "词", count: 64)
+            try expect(Vocab(terms: [exact + "词", exact]).asrHotwords() == [exact: 4], "wrong default term length")
+            let many = (0...2000).map { String($0) }
+            try expect(Vocab(terms: many).asrHotwords().count == 2000, "wrong default term count")
+            let long = many.map { $0 + String(repeating: "词", count: 20 - $0.count) }
+            try expect(Vocab(terms: long).asrHotwords().count == 1000, "wrong default total budget")
+        }
+
+        await runTest("asrProviderDefaultsAndExactPaths") {
+            let realtime = ASRConfig(provider: "dashscope-realtime")
+            try expect(realtime.resolvedProvider == .dashscopeRealtime && realtime.model == "qwen3-asr-flash-realtime" &&
+                       realtime.endpoint == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
+                       "realtime constructor defaults changed")
+            let inference = ASRConfig(provider: " DASHScope-Inference\n")
+            try expect(inference.provider == "dashscope-inference" && inference.resolvedProvider == .dashscopeInference &&
+                       inference.model == "qwen-audio-4-asr-streaming" &&
+                       inference.endpoint == "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+                       "inference constructor defaults or normalization incorrect")
+            try expect(ASRConfig(provider: "unknown").resolvedProvider == nil, "unsupported provider silently accepted")
+            for provider in ASRProvider.allCases {
+                try expect(ASRProvider.inferredFromEndpoint(provider.defaultEndpoint) == provider,
+                           "default endpoint not recognized")
+            }
+            for path in ["/asr", "/api-ws/v1/realtime-other", "/proxy/api-ws/v1/inference",
+                         "/api-ws/v1/inference/extra", "/asr?path=/api-ws/v1/inference"] {
+                try expect(ASRProvider.inferredFromEndpoint("wss://example.invalid" + path) == nil,
+                           "matched a nonstandard proxy path")
+            }
+        }
+
+        await runTest("asrExistingConfigCompatibility") {
+            let legacy = ASRConfig(provider: "dashscope-realtime")
+            let inference = ASRConfig(provider: "dashscope-inference")
+            let proxy = "wss://example.invalid/asr"
+            let endpoint = "wss://example.invalid/API-WS/V1/INFERENCE//?mode=asr#fragment"
+            let cases: [(String, ASRConfig)] = [
+                ("{}", legacy), (#"{"asr":null}"#, legacy), (#"{"asr":{}}"#, legacy),
+                (#"{"asr":{"provider":null,"endpoint":null,"model":null}}"#, legacy),
+                (#"{"asr":{"apiKey":"fixture"}}"#, ASRConfig(provider: legacy.provider, apiKey: "fixture")),
+                (#"{"asr":{"model":"custom"}}"#, ASRConfig(provider: legacy.provider, model: "custom")),
+                (#"{"asr":{"model":"\#(inference.model)"}}"#, ASRConfig(provider: legacy.provider, model: inference.model)),
+                (#"{"asr":{"endpoint":"\#(legacy.endpoint)"}}"#, legacy),
+                (#"{"asr":{"endpoint":"\#(proxy)"}}"#, ASRConfig(provider: legacy.provider, endpoint: proxy)),
+                (#"{"asr":{"provider":" DASHSCOPE-INFERENCE ","endpoint":null,"model":null}}"#, inference),
+                (#"{"asr":{"endpoint":"\#(inference.endpoint)"}}"#, inference),
+                (#"{"asr":{"provider":null,"endpoint":"\#(endpoint)"}}"#,
+                 ASRConfig(provider: inference.provider, endpoint: endpoint)),
+                (#"{"asr":{"provider":"dashscope-realtime","endpoint":"\#(endpoint)"}}"#,
+                 ASRConfig(provider: legacy.provider, endpoint: endpoint)),
+                (#"{"asr":{"provider":"dashscope-inference","endpoint":"\#(proxy)","model":"other"}}"#,
+                 ASRConfig(provider: inference.provider, endpoint: proxy, model: "other")),
+                (#"{"asr":{"endpoint":"","model":"  "}}"#, ASRConfig(provider: legacy.provider, endpoint: "", model: "  ")),
+                (#"{"asr":{"provider":"dashscope-inference","endpoint":" ","model":""}}"#,
+                 ASRConfig(provider: inference.provider, endpoint: " ", model: ""))
+            ]
+            let decoder = JSONDecoder()
+            for (index, item) in cases.enumerated() {
+                let actual = try decoder.decode(EchoConfig.self, from: Data(item.0.utf8)).asr
+                try expect(actual == item.1, "wrong provider or defaults for ASR config case \(index)")
+                try expect(try decoder.decode(ASRConfig.self, from: JSONEncoder().encode(actual)) == actual,
+                           "ASR config changed on round trip")
+            }
+            try expect(ASRConfig(provider: inference.provider, endpoint: " ", model: "").endpoint == " " &&
+                       ASRConfig(provider: inference.provider, model: "").model == "", "explicit blanks were defaulted")
+        }
+
+        await runTest("asrInvalidProviderIsSafeDecodingError") {
+            for token in [#""""#, #""  ""#, #""private-provider""#, "1", "false", "[]", "{}"] {
+                let json = #"{"asr":{"provider":\#(token),"endpoint":"wss://example.invalid/api-ws/v1/inference"}}"#
+                do {
+                    _ = try JSONDecoder().decode(EchoConfig.self, from: Data(json.utf8))
+                    throw TestFailure(description: "accepted invalid ASR provider")
+                } catch DecodingError.dataCorrupted(let context) {
+                    try expect(context.codingPath.map(\.stringValue) == ["asr", "provider"] &&
+                               context.debugDescription == "asr.provider 必须是 dashscope-inference 或 dashscope-realtime" &&
+                               context.underlyingError == nil, "unsafe or unhelpful provider error")
+                }
+            }
+        }
+
         await runTest("hotkeyPhysicalEqualityAndDisplay") {
             let standard = try NormalizedHotkey(HotkeyConfig())
             try expect(standard.key == .e && standard.modifiers == [.option], "default physical combination changed")

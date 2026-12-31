@@ -99,6 +99,27 @@ public struct Vocab: Equatable, Sendable {
         return result
     }
 
+    /// Only preferred spellings go to ASR, never the misheard side of a mapping.
+    public func asrHotwords(
+        maxTerms: Int = 2000, weight: Int = 4, maxTermLength: Int = 64, maxTotalChars: Int = 20_000
+    ) -> [String: Int] {
+        guard maxTerms > 0, maxTermLength > 0, maxTotalChars > 0 else { return [:] }
+        let clampedWeight = min(5, max(1, weight))
+        var remaining = maxTotalChars
+        var seen = Set<String>()
+        var hotwords: [String: Int] = [:]
+        for raw in terms {
+            if hotwords.count == maxTerms || remaining == 0 { break }
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let length = term.count
+            guard length > 0, length <= maxTermLength, length <= remaining,
+                  seen.insert(term.lowercased()).inserted else { continue }
+            hotwords[term] = clampedWeight
+            remaining -= length
+        }
+        return hotwords
+    }
+
     /// Localize only the labels; both modes use the same ordered glossary data.
     public func llmPromptSection(mode: OutputMode = .polish) -> String {
         guard !isEmpty else { return "" }

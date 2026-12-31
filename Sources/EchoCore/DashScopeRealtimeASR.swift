@@ -396,8 +396,10 @@ public actor DashScopeRealtimeASR {
             onLog?("<- session.updated")
         case .speechStarted:
             diagnostics.speechStartedCount += 1
-        case .partialText, .deltaText, .completed:
-            if case .completed = event { diagnostics.completedCount += 1 }
+        case .completed, .completedWithNext:
+            diagnostics.completedCount += 1
+            fallthrough
+        case .partialText, .deltaText:
             accumulator.apply(event)
             onUpdate?(accumulator.liveText)
         case .sessionFinished:

@@ -1,6 +1,9 @@
 import Foundation
 
 public enum ASRError: Error, LocalizedError {
+    case unsupportedProvider
+    case missingModel
+    case invalidRequestPayload
     case missingAPIKey(String)
     case invalidEndpoint(String)
     case serverError(code: String?, message: String)
@@ -8,6 +11,12 @@ public enum ASRError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
+        case .unsupportedProvider:
+            return "不支持的 ASR 协议（仅支持 dashscope-inference 或 dashscope-realtime）"
+        case .missingModel:
+            return "未配置 ASR 模型名称（请在 config.json 填写 asr.model）"
+        case .invalidRequestPayload:
+            return "ASR 请求报文编码失败"
         case .missingAPIKey(let env):
             return "未配置百炼 ASR API Key（请在 ~/.config/echo/config.json 填写 asr.apiKey 或设置环境变量 \(env)）"
         case .invalidEndpoint(let url):
@@ -30,6 +39,7 @@ public enum RealtimeServerEvent: Equatable, Sendable {
     case partialText(text: String, stash: String)
     case deltaText(delta: String)
     case completed(transcript: String)
+    case completedWithNext(transcript: String, nextPartial: String)
     case sessionFinished
     case serverError(code: String?, message: String)
     case protocolError(String)
@@ -151,17 +161,26 @@ public struct TranscriptAccumulator: Equatable, Sendable {
         case .deltaText(let delta):
             currentText += delta
         case .completed(let transcript):
-            let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty else {
-                flushPartialAsSegment()
-                return
-            }
-            completedSegments.append(clean)
-            currentText = ""
-            currentStash = ""
+            complete(transcript, nextPartial: "")
+        case .completedWithNext(let transcript, let nextPartial):
+            complete(transcript, nextPartial: nextPartial)
         default:
             break
         }
+    }
+
+    private mutating func complete(_ transcript: String, nextPartial: String) {
+        let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = nextPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty && next.isEmpty {
+            flushPartialAsSegment()
+            return
+        }
+        // A new draft replaces the old stash; don't commit it as part of the previous sentence.
+        let segment = clean.isEmpty ? currentText.trimmingCharacters(in: .whitespacesAndNewlines) : clean
+        if !segment.isEmpty { completedSegments.append(segment) }
+        currentText = next
+        currentStash = ""
     }
 
     public mutating func flushPartialAsSegment() {

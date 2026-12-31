@@ -26,6 +26,19 @@ package enum ErrorSanitizer {
         return parts.string ?? "无效地址"
     }
 
+    // Both error_code and error_message can echo private vocabulary.
+    static func asrInferenceErrorSummary(code: String?) -> String {
+        switch code {
+        case "InvalidApiKey", "AuthenticationError": return "百炼 API Key 无效或鉴权失败"
+        case "AccessDenied", "Forbidden": return "无权访问该模型或服务未开通"
+        case "Throttling", "RateLimitExceeded": return "请求频率超限"
+        case "InvalidParameter": return "请求参数无效"
+        case "ModelNotFound", "InvalidModel": return "指定的语音模型不可用"
+        case "QuotaExceeded", "InsufficientQuota": return "服务额度不足"
+        default: return "上游语音服务返回错误"
+        }
+    }
+
     private static let fallback = "上游服务未提供可显示的错误摘要"
 
     // In-band errors can echo the entire prompt, including the app name and history.

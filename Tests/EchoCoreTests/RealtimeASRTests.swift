@@ -105,6 +105,135 @@ private final class SocketPlan: @unchecked Sendable {
 
 extension TestRunner {
     func realtimeASRTests() async {
+        await runTest("inferenceTaskPayloads") {
+            var config = ASRConfig(provider: "dashscope-inference", model: " qwen-audio-3.1-asr-flash-streaming\n",
+                                   apiKey: "fixture", vadThreshold: 0.9, vadSilenceMs: 6000)
+            for words in [[:], ["SwiftPM": 4, "回声": 3]] {
+                let run = try InferenceEventParser.buildRunTaskPayload(config: config, hotwords: words, taskID: "abc")
+                let vocabulary = words.isEmpty ? "" : #","vocabulary":{"SwiftPM":4,"回声":3}"#
+                let expected = """
+                {"header":{"action":"run-task","streaming":"duplex","task_id":"abc"},\
+                "payload":{"function":"recognition","input":{},"model":"qwen-audio-3.1-asr-flash-streaming",\
+                "parameters":{"disfluency_removal_enabled":false,"format":"pcm","max_sentence_silence":6000,\
+                "sample_rate":16000\(vocabulary)},"task":"asr","task_group":"audio"}}
+                """
+                try expect(run == expected, "inference run-task shape, sorted keys or vocabulary mismatch")
+            }
+            let finish = try InferenceEventParser.buildFinishTaskPayload(taskID: "abc")
+            try expect(finish == #"{"header":{"action":"finish-task","streaming":"duplex","task_id":"abc"},"payload":{"input":{}}}"#,
+                       "inference finish-task mismatch")
+            config.model = " \n "
+            do {
+                _ = try InferenceEventParser.buildRunTaskPayload(config: config, hotwords: [:], taskID: "abc")
+                throw TestFailure(description: "encoded a blank model")
+            } catch ASRError.missingModel {
+                try expect(ASRError.missingModel.errorDescription == "未配置 ASR 模型名称（请在 config.json 填写 asr.model）",
+                           "missing model guidance")
+            }
+            try expect(ASRError.unsupportedProvider.errorDescription ==
+                       "不支持的 ASR 协议（仅支持 dashscope-inference 或 dashscope-realtime）" &&
+                       ASRError.invalidRequestPayload.errorDescription == "ASR 请求报文编码失败", "unsafe ASR configuration errors")
+        }
+
+        await runTest("inferenceEventsRequireMatchingTask") {
+            func parse(_ json: String) -> RealtimeServerEvent {
+                InferenceEventParser.parse(jsonString: json, expectedTaskID: "current")
+            }
+            for malformed in ["{", "{}", #"{"header":{}}"#, #"{"header":{"event":0}}"#, #"{"header":{"event":" "}}"#] {
+                guard case .protocolError = parse(malformed) else { throw TestFailure(description: "invalid header accepted") }
+            }
+            try expect(parse(#"{"header":{"event":"future-event"},"payload":"other"}"#) == .ignored(type: "future-event"),
+                       "unknown event was not ignored")
+            try expect(parse(#"{"header":{"event":"task-started","task_id":"current"}}"#) == .sessionUpdated,
+                       "task start was not acknowledged")
+            try expect(parse(#"{"header":{"event":"task-finished","task_id":"current"}}"#) == .sessionFinished,
+                       "task finish was not acknowledged")
+            for name in ["task-started", "result-generated", "task-finished", "task-failed"] {
+                for field in ["", #","task_id":null"#, #","task_id":"old""#] {
+                    let json = """
+                    {"header":{"event":"\(name)"\(field)},"payload":{"output":{"sentence":{"text":"old","sentence_end":true}}}}
+                    """
+                    try expect(parse(json) == .protocolError("任务 ID 不匹配"), "cross-task \(name) accepted")
+                }
+            }
+        }
+
+        await runTest("inferenceFailureOnlyReturnsLocalSummary") {
+            let cases: [([String], String)] = [
+                (["InvalidApiKey", "AuthenticationError"], "百炼 API Key 无效或鉴权失败"),
+                (["AccessDenied", "Forbidden"], "无权访问该模型或服务未开通"),
+                (["Throttling", "RateLimitExceeded"], "请求频率超限"),
+                (["InvalidParameter"], "请求参数无效"),
+                (["ModelNotFound", "InvalidModel"], "指定的语音模型不可用"),
+                (["QuotaExceeded", "InsufficientQuota"], "服务额度不足"),
+                (["", "private-hotword", "InvalidParameter: private"], "上游语音服务返回错误")
+            ]
+            for (codes, summary) in cases {
+                for code in codes {
+                    let field = code.isEmpty ? "" : #","error_code":"\#(code)""#
+                    let json = """
+                    {"header":{"event":"task-failed","task_id":"abc"\(field),"error_message":"private vocabulary"}}
+                    """
+                    let event = InferenceEventParser.parse(jsonString: json, expectedTaskID: "abc")
+                    try expect(event == .serverError(code: nil, message: summary), "upstream ASR error leaked or misclassified")
+                }
+            }
+        }
+
+        await runTest("inferenceStrictSentenceDecoding") {
+            func result(_ payload: String) -> RealtimeServerEvent {
+                let json = #"{"header":{"event":"result-generated","task_id":"abc"},"payload":\#(payload)}"#
+                return InferenceEventParser.parse(jsonString: json, expectedTaskID: "abc")
+            }
+            func sentence(_ json: String) -> RealtimeServerEvent {
+                result(#"{"output":{"sentence":\#(json)}}"#)
+            }
+            for payload in ["null", "{}", #"{"output":{}}"#, #"{"output":{"sentence":[]}}"#] {
+                guard case .protocolError = result(payload) else { throw TestFailure(description: "invalid result accepted") }
+            }
+            for json in [
+                "{}", #"{"text":null}"#, #"{"text":1}"#, #"{"heartbeat":1,"text":"x"}"#,
+                #"{"heartbeat":"true"}"#, #"{"sentence_begin":1,"text":""}"#, #"{"sentence_end":0,"text":"x"}"#,
+                #"{"text":"x","stash":"draft"}"#, #"{"text":"x","stash":{"text":false}}"#
+            ] {
+                guard case .protocolError = sentence(json) else { throw TestFailure(description: "invalid sentence accepted: \(json)") }
+            }
+            let cases: [(String, RealtimeServerEvent)] = [
+                (#"{"heartbeat":true}"#, .ignored(type: "heartbeat")),
+                (#"{"sentence_begin":true,"text":""}"#, .speechStarted),
+                (#"{"sentence_begin":true,"text":"a"}"#, .partialText(text: "a", stash: "")),
+                (#"{"sentence_begin":true,"text":"","stash":{"text":"b"}}"#, .partialText(text: "", stash: "b")),
+                (#"{"heartbeat":false,"text":"a","sentence_end":false,"stash":{"text":"b"}}"#, .partialText(text: "a", stash: "b")),
+                (#"{"sentence_end":true,"text":"a"}"#, .completed(transcript: "a")),
+                (#"{"sentence_end":true,"text":"","stash":{"text":""}}"#, .completed(transcript: "")),
+                (#"{"sentence_end":true,"text":"a","stash":{"text":"b"}}"#, .completedWithNext(transcript: "a", nextPartial: "b"))
+            ]
+            for (json, expected) in cases {
+                try expect(sentence(json) == expected, "wrong inference sentence mapping: \(json)")
+            }
+        }
+
+        await runTest("inferenceCompletionTransfersDraftExactlyOnce") {
+            var acc = TranscriptAccumulator()
+            acc.apply(.partialText(text: " 前句 ", stash: "后句"))
+            acc.apply(.completedWithNext(transcript: " \n", nextPartial: " 后句 "))
+            try expect(acc.completedSegments == ["前句"] && acc.currentText == "后句" && acc.currentStash.isEmpty &&
+                       acc.liveText == "前句后句", "blank completion committed the next draft twice")
+            acc.apply(.completedWithNext(transcript: " 后句修正。 ", nextPartial: " 末句 "))
+            try expect(acc.completedSegments == ["前句", "后句修正。"] && acc.liveText == "前句后句修正。末句",
+                       "final transcript did not replace the draft")
+            acc.apply(.partialText(text: "末句", stash: "草稿"))
+            acc.apply(.completedWithNext(transcript: "", nextPartial: "\n"))
+            acc.flushPartialAsSegment()
+            try expect(acc.completedSegments == ["前句", "后句修正。", "末句草稿"] && acc.currentText.isEmpty &&
+                       acc.currentStash.isEmpty, "all-blank completion did not flush the whole partial once")
+            acc.apply(.partialText(text: " ", stash: "新句"))
+            acc.apply(.completedWithNext(transcript: "", nextPartial: "新句"))
+            acc.apply(.completed(transcript: "新句。"))
+            try expect(acc.completedSegments == ["前句", "后句修正。", "末句草稿", "新句。"],
+                       "stash-only draft left a duplicate or empty segment")
+        }
+
         await runTest("realtimeEventParsingAndAccumulator") {
             let cfg = ASRConfig()
             let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, Swift CLI")
