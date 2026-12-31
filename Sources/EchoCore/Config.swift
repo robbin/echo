@@ -69,7 +69,7 @@ public struct ASRConfig: Codable, Equatable, Sendable {
     fileprivate static let legacyDefaults = ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue)
 
     public init(
-        provider: String = ASRProvider.dashscopeRealtime.rawValue,
+        provider: String = ASRProvider.dashscopeInference.rawValue,
         endpoint: String? = nil,
         model: String? = nil,
         apiKey: String = "",
@@ -78,7 +78,7 @@ public struct ASRConfig: Codable, Equatable, Sendable {
         vadSilenceMs: Int = 800
     ) {
         let resolved = ASRProvider(name: provider)
-        let defaults = resolved ?? .dashscopeRealtime
+        let defaults = resolved ?? .dashscopeInference
         self.provider = resolved?.rawValue ?? provider
         self.endpoint = endpoint ?? defaults.defaultEndpoint
         self.model = model ?? defaults.defaultModel

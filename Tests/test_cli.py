@@ -410,6 +410,20 @@ class CLITests(unittest.TestCase):
                     self.assertNotIn(forbidden, result.stdout + result.stderr)
                 self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), self.config)
 
+    def test_doctor_fresh_asr_defaults_do_not_migrate_existing_files(self):
+        fresh = subprocess.run([self.cli, "doctor"], env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn("ASR 节点：wss://dashscope.aliyuncs.com/api-ws/v1/inference · 协议 dashscope-inference "
+                      "· 模型 qwen-audio-4-asr-streaming", fresh.stdout.splitlines())
+        self.assertEqual(list(self.config_dir.iterdir()), [])
+        for config in [{}, {"asr": None}, {"asr": {}}, {"asr": {"endpoint": "wss://example.invalid/asr"}}]:
+            with self.subTest(config=config):
+                self.config = config
+                result = self.invoke("doctor")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("· 协议 dashscope-realtime · 模型 qwen3-asr-flash-realtime", result.stdout)
+                self.assertEqual(json.loads((self.config_dir / "config.json").read_text()), config)
+
     def test_doctor_accepts_partial_asr_and_hotkey(self):
         self.config = {"asr": {"apiKey": "offline-fixture"}, "hotkey": {"key": "r"}}
         result = self.invoke("doctor")

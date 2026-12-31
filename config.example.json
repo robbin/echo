@@ -1,8 +1,8 @@
 {
   "asr": {
-    "provider": "dashscope-realtime",
-    "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime",
-    "model": "qwen3-asr-flash-realtime",
+    "provider": "dashscope-inference",
+    "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+    "model": "qwen-audio-4-asr-streaming",
     "apiKey": "",
     "apiKeyEnv": "DASHSCOPE_API_KEY",
     "vadThreshold": 0.2,

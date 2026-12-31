@@ -5,6 +5,29 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-31
+
+We recommend upgrading to 2.1.0 for Qwen-Audio-4-ASR-Streaming and safer recovery after reconnects. Existing Realtime users can upgrade without changing their configuration.
+
+### Added
+
+- Added DashScope's duplex WebSocket protocol at `/api-ws/v1/inference` for `qwen-audio-4-asr-streaming` and compatible models. Echo waits for the matching task to start before streaming binary PCM.
+- Added instant hotwords from `vocab.txt`. Echo sends preferred spellings, not the misheard side of a correction. No cloud vocabulary setup is required.
+- `echo-cli doctor` now shows the ASR protocol and model alongside the sanitized endpoint.
+
+### Changed
+
+- New installations and benchmarks without `--config` now use `dashscope-inference` and `qwen-audio-4-asr-streaming`. Existing files keep Realtime, including partial configurations and custom proxy paths, unless they select Inference explicitly or omit the provider and use the exact Inference path.
+
+### Fixed
+
+- Preserve the WAV and warn about incomplete transcription if the server returned text before the first audio send completed and the connection then dropped.
+
+### Security
+
+- Validate task IDs and event field types before accepting results or finish acknowledgements. Reject unsupported providers without echoing user input.
+- Map Inference failures to local messages instead of exposing upstream error codes, response text or private hotwords.
+
 ## [2.0.1] - 2026-12-23
 
 ### Added
@@ -155,7 +178,8 @@ Dates below come from the annotated Git tags (UTC+08:00), not independently veri
 - Initial tagged macOS menu bar app with hotkey recording, realtime ASR, optional streaming polishing, personal vocabulary, local history and automatic paste.
 - Included local installation and one-way configuration sync scripts.
 
-[Unreleased]: https://github.com/robbin/echo/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/robbin/echo/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/robbin/echo/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/robbin/echo/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/robbin/echo/compare/v1.7.0...v2.0.0
 [1.7.0]: https://github.com/robbin/echo/compare/v1.6.2...v1.7.0

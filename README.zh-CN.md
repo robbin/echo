@@ -27,8 +27,8 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 - 两种录音手势：默认用 `Option+Space` 或 `Option+E`。长段口述可以短按开始、再按结束；一两句短指令可以按住说话，松手即停。
 - 中文口述，直接输出英文：按 `Option+Shift+Space` 或 `Option+Shift+E` 开始英文直译。Echo 保留识别原文，直接生成英文，不先生成中文整理稿。通常每段调用一次 LLM；检测到疑似上文重复时，仅对异常段重试一次。
 - 不抢焦点、保护剪贴板：非激活浮窗胶囊展示实时声波与处理进度。自动粘贴前复核前台应用 PID，临时写入和恢复仅在本机生效。Echo 会标记临时内容，但第三方剪贴板管理器可能仍会保存它。
-- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再整理或翻译；支持十几分钟连续口述（`server_vad` 自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发处理，合并时保留列表衔接和英文词间空格。录音或处理时可在菜单或胶囊中取消；临时热键注册成功时也可按 `Esc`。
-- 双层个人词表：纯文本 `vocab.txt` 同时注入上游 ASR 声学上下文与下游 LLM 润色提示词，支持专词与 `错词 -> 正确词` 映射。
+- 长口述不丢稿：录音同步增量写入本地 WAV，识别原文先原子落盘再整理或翻译；支持十几分钟连续口述（服务端自动切句 + 断线重连）。默认在原文达到 1800 字时自动分段并发处理，合并时保留列表衔接和英文词间空格。录音或处理时可在菜单或胶囊中取消；临时热键注册成功时也可按 `Esc`。
+- 双层个人词表：`vocab.txt` 为 ASR 提供即时热词或声学上下文，也为 LLM 提供纠错参考，支持专词与 `错词 -> 正确词` 映射。
 - 模型与配置完全可控：自带 API Key 直连阿里云百炼实时 ASR 与任意 OpenAI 兼容 LLM（Ollama Cloud、DeepSeek 官网、百炼等），快捷键、录音静音、留底数量均可自定义。
 - 本地存储与隐私：不抓取屏幕或编辑器正文，不读取剪贴板历史，不收集任何账号或遥测数据；配置、历史与录音全部保存在 `~/.config/echo/`（目录权限 `0700`，文件权限 `0600`）。
 
@@ -37,7 +37,7 @@ Echo 是一款极简的 macOS 原生菜单栏语音转文字工具，使用纯 S
 - macOS 14.0（Sonoma）及以上
 - 带 Swift 6 工具链的 Apple Command Line Tools，无需安装完整 Xcode。四个 SwiftPM target 均使用 Swift 6 语言模式。
 - 离线脚本与测试需要 Python 3.9+。可使用符合版本要求的 `/usr/bin/python3` 或 Homebrew Python 3.9+，用 `python3 --version` 检查。
-- 一个阿里云百炼 API Key（用于 `qwen3-asr-flash-realtime` 实时语音识别）
+- 一个阿里云百炼 API Key（需有权使用所选流式识别模型，新装默认 `qwen-audio-4-asr-streaming`）
 - 可选：一个 OpenAI 兼容 LLM API Key（Ollama Cloud、DeepSeek 官网或百炼，用于中文整理和英文直译；关闭 LLM 后仅可输出 ASR 原文）
 
 ## 5 分钟快速上手
@@ -116,7 +116,7 @@ chmod 600 ~/.config/echo/config.json
 
 ```json
 {
-  "asr": { "apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY" },
+  "asr": { "provider": "dashscope-inference", "apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY" },
   "llm": { "enabled": false }
 }
 ```
@@ -187,11 +187,20 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 ## 配置说明
 
-配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层、`asr`、`llm` 及每个热键对象都可以只填要修改的字段。缺省或 `null` 通常使用默认值；`translateHotkey` 设为 `null` 或 `[]` 会关闭翻译热键，推理档位按下方兼容规则处理。类型错误仍会报错。
+配置文件位于 `~/.config/echo/config.json`（权限 `0600`），完整默认模板见 [config.example.json](config.example.json)。顶层、`asr`、`llm` 及每个热键对象都可以只填要修改的字段。缺省或 `null` 通常使用默认值；`translateHotkey` 设为 `null` 或 `[]` 会关闭翻译热键，ASR 协议和推理档位按下方兼容规则处理。类型错误仍会报错。
 
 新安装默认请求中文整理 `low`、英文直译 `high`。升级不会自动改写已有配置或开启思考。旧文件没有英文档位时，英文继续沿用基础档位，切换静音重存也不会自动补上 `high`。如果连 `llm` 或所有思考字段都没有，两种模式仍按旧默认关闭思考。
 
 想沿用旧设置，只需保留原文件。想分别调节两种模式，在 `llm` 中明确写入 `reasoningEffort` 和 `translateReasoningEffort`。例如中文用 `"none"`、英文用 `"high"`。思考可能延长等待首字的时间，实际分档和耗时取决于服务端与模型。
+
+### 选择百炼语音识别协议
+
+没有配置文件时，Echo 默认使用 `dashscope-inference` 和 `qwen-audio-4-asr-streaming`。升级不会改写已有文件。`{}`、缺少 `asr`、`asr` 为 `null` 或空对象、只填 Key 或只配 `/asr` 等代理路径，都会继续使用 `dashscope-realtime`。省略 `provider` 或设为 `null` 时，只有路径恰好是 `/api-ws/v1/inference` 才选用 Inference（忽略大小写和末尾斜杠）。
+
+切换时在 `asr` 对象内保留凭据，把 `provider` 设为 `"dashscope-inference"`；要回退则设为 `"dashscope-realtime"`。使用标准服务时，删除原来的 `endpoint` 和 `model`，Echo 会按协议补齐下列配对。显式填写的值不会被替换，空串也不会触发默认值。使用代理时请保留代理地址，明确指定对应的协议和模型。改完可用 `swift run echo-cli doctor` 离线核对。
+
+- Inference：`wss://dashscope.aliyuncs.com/api-ws/v1/inference`，模型 `qwen-audio-4-asr-streaming`。切换到同协议模型（如 `qwen-audio-3.1-asr-flash-streaming`）只需改 `model`。
+- Realtime：`wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime`，模型 `qwen3-asr-flash-realtime`。只改 `model` 不会改写地址中的模型参数。
 
 ### 常见润色服务端点配置
 
@@ -264,12 +273,13 @@ export ECHO_SIGN_IDENTITY="Echo Dev"
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `asr` / `llm` | 下列字段组成的对象 | 可只填部分字段。已有文件的推理档位按上文兼容规则处理 |
-| `asr.provider` | `"dashscope-realtime"` | 服务标识，当前客户端使用百炼实时识别协议 |
-| `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime` | WebSocket 地址，须有主机名，不含用户名或密码；支持 `ws` 和 `wss`，远端请用 `wss` |
-| `asr.model` | `"qwen3-asr-flash-realtime"` | 模型名。只修改此字段不会改写端点地址中的模型参数 |
+| `asr` / `llm` | 下列字段组成的对象 | 可只填部分字段。已有文件的 ASR 协议和推理档位按上文兼容规则处理 |
+| `asr.provider` | `"dashscope-inference"` | WebSocket 协议，可选 `dashscope-inference` 或 `dashscope-realtime` |
+| `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/inference` | WebSocket 地址，须有主机名，不含用户名或密码；支持 `ws` 和 `wss`，远端请用 `wss` |
+| `asr.model` | `"qwen-audio-4-asr-streaming"` | Inference 通过 `run-task` 发送模型名，不允许留空 |
 | `asr.apiKey` / `asr.apiKeyEnv` | `""` / `DASHSCOPE_API_KEY` | 优先使用 `apiKey`，为空时读取对应环境变量 |
-| `asr.vadThreshold` / `asr.vadSilenceMs` | `0.2` / `800` | 服务端语音活动检测阈值（`-1.0`～`1.0`，越低越灵敏）与静默切句时长（200～6000 毫秒） |
+| `asr.vadThreshold` | `0.2` | 仅 `dashscope-realtime` 使用，服务端语音活动检测阈值，`-1.0`～`1.0`，越低越灵敏 |
+| `asr.vadSilenceMs` | `800` | 两种协议通用，服务端静默切句时长（200～6000 毫秒），不控制停录 |
 | `llm.enabled` | `true` | 仅使用 ASR 时设为 `false`，无需配置 LLM Key |
 | `llm.baseUrl` | `https://ollama.com/v1` | HTTP(S) 接口根地址，须有主机名，不含用户名、密码、查询参数或片段。Echo 追加 `/chat/completions` |
 | `llm.model` | `"deepseek-v4.1-flash"` | 服务商的模型标识 |
@@ -341,7 +351,9 @@ K8S -> Kubernetes
 Swfit -> Swift
 ```
 
-每次开始录音时自动重新加载，无需重启应用。英文直译使用英文说明，词条和映射仍按原内容及顺序作为只读参考。
+每次录音开始时重新加载，无需重启。ASR 只接收纯词条和映射右侧的正确词，不发送左侧误听词。Inference 将这些词作为即时热词写入 `parameters.vocabulary`（权重 4），无需在百炼控制台预建词表。Echo 忽略大小写去重，跳过超过 64 个字符的词条，最多发送 2000 条、合计不超过 20000 个字符。Realtime 通过 `corpus.text` 发送最多 4000 个字符的声学上下文。
+
+整理和翻译时，LLM 会收到完整词条和纠错映射；英文直译使用英文说明，词条和映射仍按原内容及顺序作为只读参考。只填写可与服务商分享的内容。
 
 ### 数据目录与隐私留底
 
@@ -373,12 +385,12 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 
 ### 用 latency.log 排查识别问题
 
-录音时，单次建连和发送配置超过 2.5 秒，或一帧音频发送停滞 3 秒，Echo 会尝试重连，按原顺序补发未发送成功的音频。停录后等连接就绪最多 4 秒，整个识别收尾最多 8 秒。服务提前结束会话，或重连后最终转写为空时，录音一律保留在 `recordings/pending/`。
+录音时，单次握手超过 2.5 秒（Inference 包括等待 `task-started`），或一帧音频发送停滞 3 秒，Echo 会尝试重连，按原顺序补发未发送成功的音频。停录后等连接就绪最多 4 秒，整个识别收尾最多 8 秒。服务提前结束会话，或重连后最终转写为空时，录音一律保留在 `recordings/pending/`。
 
 每行先记录时间、状态（`ok`、`fallback`、`failed`、`cancelled`、`no_speech`）和录音时长 `dur`（秒）。`ok` 不代表一定执行了粘贴。有 ASR 诊断时，日志行尾会追加以下字段。耗时单位为毫秒，`-` 表示未观测到：
 
 - `asr_end` 是识别终止原因，`phase` 是结束前的阶段。例如 `ready_timeout` 表示连接未及时就绪，`finish_ack_timeout` 表示未及时收到结束确认。
-- `att` 是连接尝试总数，`open` 是本次 WebSocket 打开耗时，`ready` 是从启动到首次就绪的耗时，括号内 `ack` 表示收到配置确认，`fb` 表示等待确认超时后继续。
+- `att` 是连接尝试总数，`open` 是本次 WebSocket 打开耗时，`ready` 是从启动到首次就绪的耗时，括号内 `ack` 表示收到配置确认，`fb` 表示等待确认超时后继续，仅 Realtime 允许。
 - `tx`、`pend`、`drop` 分别是发送成功、尚未发送成功、缓冲溢出的音频字节数，不计尾静音。比如 `tx=0 | pend=96000 | drop=0` 表示 3 秒音频还没发出去，并非缓冲溢出。
 - `fin` 是结束请求发送状态和是否收到结束事件（1 或 0），`ack` 是发送完成到收到确认的耗时，`ws`、`net` 分别是对端关闭码、网络或 HTTP 短码。日志不含转写、地址、凭据或报错正文。
 
@@ -388,7 +400,7 @@ Echo 在本地检查模型是否在段首或分块接缝照搬了本次请求附
 
 `doctor` 与 `history` 不联网，缺少配置时不创建目录。`doctor` 列出主热键组和英文直译热键组、热键模式、静默自动结束设置，并按条目提示无效组合和跨组冲突。它不探测系统热键占用，实际生效的组合以 App 菜单为准。
 
-`doctor` 还显示英文翻译就绪状态、中文和英文各自的请求档位、英文是否继承以及实际发送的推理参数。它会标明百炼仅支持开关的情况，不探测服务端能力。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
+`doctor` 显示 ASR 节点、协议、模型、英文翻译就绪状态、中文和英文各自的请求档位、英文是否继承以及实际发送的推理参数。它会标明百炼仅支持开关的情况，不探测服务端能力。端点只输出协议、主机、端口与路径，去除 URL 中的用户名、密码、查询参数及片段。上游错误摘要中的 HTTP 和 WebSocket 地址也按相同规则脱敏。录音整理、翻译和历史操作的 LLM HTTP 错误只显示状态码和本地安全提示，即使旧记录的应用名被省略也一样。CLI 直接整理时若附带应用名或前段上文，也采用这一规则。
 
 ```bash
 swift run echo-cli doctor
@@ -431,9 +443,9 @@ python3 scripts/benchmark-samples.py /path/to/samples --translate --config /path
 
 样本文件须位于指定目录内。`.pcm` 直接回放；`.ogg`、`.wav`、`.m4a`、`.mp3` 需要 FFmpeg 转换。可用 `ECHO_FFMPEG_BIN` 指定可执行路径或命令名，指定无效时直接报告错误。未指定时依次查找 `PATH` 中的 `ffmpeg` 和 `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`。清单不接受播放列表或其他格式。文件扩展名不区分大小写。
 
-不传 `--config` 时使用新装默认档位和空词表。显式传入空路径会报错退出，不回退到默认服务。传入有效路径时从指定配置提取允许的参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
+不传 `--config` 时，从 `config.example.json` 提取新装默认的 ASR 协议、端点、模型和推理档位，使用空词表。显式指定旧配置时沿用旧协议兼容规则。显式传入空路径会报错退出，不回退到默认服务。传入有效路径时从指定配置提取允许的参数和词表快照，不复制 `apiKey` 或 `apiKeyEnv`。识别与润色分别选择凭据：
 
-- ASR：仅 `wss://dashscope.aliyuncs.com` 和 `wss://dashscope-intl.aliyuncs.com` 使用 `DASHSCOPE_API_KEY`。省略 `asr.endpoint` 时沿用默认百炼端点。自定义端点须传 `--asr-api-key-env ENV_NAME`。
+- ASR：仅 `wss://dashscope.aliyuncs.com` 和 `wss://dashscope-intl.aliyuncs.com` 使用 `DASHSCOPE_API_KEY`。省略 `asr.endpoint` 时按所选协议使用对应的百炼端点。自定义端点须传 `--asr-api-key-env ENV_NAME`。
 - LLM：标准 HTTPS 主机 `ollama.com`、`api.deepseek.com`、`dashscope.aliyuncs.com` 分别使用 `OLLAMA_API_KEY`、`DEEPSEEK_API_KEY`、`DASHSCOPE_API_KEY`。自定义端点须传 `--llm-api-key-env ENV_NAME`。
 
 标准端点只接受默认端口或显式 `:443`。两个参数都只传环境变量名，不传密钥本身。缺少必需参数或变量名无效时，脚本会在构建和回放前退出。

@@ -63,9 +63,16 @@ def snapshot(config_path: Path | None, llm_api_key_env: str | None = None,
         if name is not None and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise KeyEnvError(f"--{section}-api-key-env requires an environment variable name")
     if config_path is None:
-        # An empty JSON object selects legacy defaults. Copy only the public new-install thinking settings.
-        defaults = json.loads((REPO_ROOT / "config.example.json").read_text(encoding="utf-8"))["llm"]
-        return json.dumps({"llm": {k: defaults[k] for k in REASONING_FIELDS}}).encode(), b""
+        # An empty JSON object selects legacy ASR and thinking defaults in Swift.
+        defaults = json.loads((REPO_ROOT / "config.example.json").read_text(encoding="utf-8"))
+        asr = {k: defaults["asr"][k] for k in ("provider", "endpoint", "model")}
+        # A locally edited template must not redirect the default credential to another host.
+        url = urlsplit(asr["endpoint"])
+        if (url.scheme != "wss" or url.netloc.lower().removesuffix(":443") not in ASR_KEY_ENVS
+                or url.query or url.fragment):
+            raise KeyEnvError("Expected a standard DashScope WSS endpoint in config.example.json")
+        llm = {k: defaults["llm"][k] for k in REASONING_FIELDS}
+        return json.dumps({"asr": asr, "llm": llm}).encode(), b""
     src = config_object(config_path.read_bytes())
     config = {"fallbackToRawOnPolishError": src.get("fallbackToRawOnPolishError", True)}
     for section, fields, url_field, default_url, override, providers in (

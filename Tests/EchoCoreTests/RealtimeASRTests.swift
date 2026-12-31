@@ -122,7 +122,7 @@ final class SocketPlan: @unchecked Sendable {
     }
 
     func client(
-        config: ASRConfig = ASRConfig(provider: "dashscope-realtime", apiKey: "fixture"),
+        config: ASRConfig = ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue, apiKey: "fixture"),
         handshake: UInt64 = 0, confirm: UInt64 = 10_000, reconnect: UInt64 = 0,
         connect: UInt64 = 2500, stall: UInt64 = 3000, ready: Double = 4, latency: RecordingLatency? = nil
     ) -> DashScopeRealtimeASR {
@@ -346,6 +346,7 @@ extension TestRunner {
 
     func realtimeASRTests() async {
         await inferenceTransportTests()
+        let realtime = ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue)
         await runTest("inferenceTaskPayloads") {
             var config = ASRConfig(provider: "dashscope-inference", model: " qwen-audio-3.1-asr-flash-streaming\n",
                                    apiKey: "fixture", vadThreshold: 0.9, vadSilenceMs: 6000)
@@ -479,8 +480,7 @@ extension TestRunner {
         }
 
         await runTest("realtimeEventParsingAndAccumulator") {
-            let cfg = ASRConfig()
-            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: cfg, corpusText: "Echo, Swift CLI")
+            let updateJSON = try RealtimeEventParser.buildSessionUpdatePayload(config: realtime, corpusText: "Echo, Swift CLI")
             try expect(updateJSON.contains("\"server_vad\""), "missing server_vad")
             try expect(updateJSON.contains("\"corpus\""), "missing corpus")
             try expect(!updateJSON.contains("\"language\""), "language should be omitted for mixed zh/en")
@@ -568,7 +568,7 @@ extension TestRunner {
                     }
                 }
                 let client = SocketPlan(socket).client()
-                let pipe = RecordingPipeline(config: EchoConfig(), historyStore: store,
+                let pipe = RecordingPipeline(config: EchoConfig(asr: realtime), historyStore: store,
                     asrFactory: { _, _, _, _ in client },
                     polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
                 try await pipe.start(activeApp: nil)
@@ -675,7 +675,7 @@ extension TestRunner {
                 let dir = root.appendingPathComponent(UUID().uuidString)
                 let store = HistoryStore(fileURL: dir.appendingPathComponent("entries.jsonl"),
                                          recordingsDir: dir.appendingPathComponent("recordings"), keepRecordings: 0)
-                let pipeline = RecordingPipeline(config: EchoConfig(), historyStore: store,
+                let pipeline = RecordingPipeline(config: EchoConfig(asr: realtime), historyStore: store,
                     asrFactory: { _, _, _, _ in client },
                     polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
                 let pcm = Data(repeating: 8, count: 96_000)
@@ -719,7 +719,7 @@ extension TestRunner {
             let file = dir.appendingPathComponent("entries.jsonl")
             let recordings = dir.appendingPathComponent("recordings")
             let store = HistoryStore(fileURL: file, recordingsDir: recordings, keepRecordings: 0)
-            let pipeline = RecordingPipeline(config: EchoConfig(), historyStore: store,
+            let pipeline = RecordingPipeline(config: EchoConfig(asr: realtime), historyStore: store,
                 asrFactory: { _, _, _, _ in client },
                 polisherFactory: { _, _ in { _, _, _, _, _ in throw TestFailure(description: "unexpected polish") } })
             let head = Data(repeating: 1, count: 3200)
@@ -881,7 +881,7 @@ extension TestRunner {
         await runTest("injectedWebSocketLifecycle") {
             let socket = TestSocket()
             let client = DashScopeRealtimeASR(
-                config: ASRConfig(apiKey: "test"), corpusText: "",
+                config: ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue, apiKey: "test"), corpusText: "",
                 webSocketFactory: { _ in socket },
                 handshakeFallbackDelayMs: 250, updateConfirmTimeoutMs: 500, reconnectBaseDelayMs: 300
             )
@@ -1217,10 +1217,10 @@ extension TestRunner {
         await runTest("asrConfigurationAndErrorDescriptions") {
             let plan = SocketPlan()
             for config in [
-                ASRConfig(apiKeyEnv: "ECHO_OFFLINE_TEST_UNSET_\(UUID())"),
-                ASRConfig(endpoint: "not-a-websocket", apiKey: "fixture"),
-                ASRConfig(endpoint: "https://invalid.example", apiKey: "fixture"),
-                ASRConfig(endpoint: "https://invalid.example/proxy/fixture/v1", apiKey: "fixture")
+                ASRConfig(provider: realtime.provider, apiKeyEnv: "ECHO_OFFLINE_TEST_UNSET_\(UUID())"),
+                ASRConfig(provider: realtime.provider, endpoint: "not-a-websocket", apiKey: "fixture"),
+                ASRConfig(provider: realtime.provider, endpoint: "https://invalid.example", apiKey: "fixture"),
+                ASRConfig(provider: realtime.provider, endpoint: "https://invalid.example/proxy/fixture/v1", apiKey: "fixture")
             ] {
                 do {
                     try await plan.client(config: config).start()

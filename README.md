@@ -27,8 +27,8 @@ For full Chinese documentation, design philosophy, and product comparisons, see 
 - **Hybrid tap-or-hold hotkeys**: Defaults to `Option+Space` and `Option+E` (no single-key `Fn` hijacking, no Input Monitoring permission). Short-press toggles long dictation; press-and-hold (≥ 400 ms) stops on release.
 - **Direct Chinese-to-English dictation**: Press `Option+Shift+Space` or `Option+Shift+E` (or toggle continuous English mode in the menu) to dictate in Chinese and output idiomatic English directly while preserving the raw transcript.
 - **Automatic paste safeguards**: A non-activating `NSPanel` keeps focus on your app. Echo checks its PID, skips known secure fields and marks temporary clipboard entries as transient. Temporary writes and restoration stay on this Mac. Clipboard managers may ignore these markers.
-- **Recoverable recordings**: Incrementally writes local 16 kHz WAV audio to `recordings/pending/`, atomically persists the raw ASR transcript before polishing/translation, supports continuous multi-minute dictation (`server_vad` + auto-reconnect), and chunks long transcripts (default ≥ 1,800 chars) concurrently.
-- **Dual-layer personal vocabulary**: Plain-text `~/.config/echo/vocab.txt` feeds both upstream realtime ASR hints and downstream LLM polishing (`term` and `wrong -> right` mappings).
+- **Recoverable recordings**: Incrementally writes local 16 kHz WAV audio to `recordings/pending/`, atomically persists the raw ASR transcript before polishing/translation, supports continuous multi-minute dictation (server-side segmentation and automatic reconnection), and chunks long transcripts (default ≥ 1,800 chars) concurrently.
+- **Dual-layer personal vocabulary**: Plain-text `~/.config/echo/vocab.txt` supplies ASR hotwords or context and guides LLM polishing (`term` and `wrong -> right` mappings).
 - **Bring your own keys**: Echo connects directly to DashScope ASR and your chosen OpenAI-compatible LLM. No Echo account or telemetry. Local files live under `~/.config/echo/` by default (`0700` directories, `0600` files).
 
 ## Requirements
@@ -36,7 +36,7 @@ For full Chinese documentation, design philosophy, and product comparisons, see 
 - macOS 14.0 (Sonoma) or later
 - Apple Command Line Tools with a Swift 6 toolchain (`xcode-select --install`, no full Xcode needed). Check with `swift --version`. All four SwiftPM targets use Swift 6 language mode.
 - Python 3.9+ for offline scripts and tests. Use `/usr/bin/python3` if it meets this requirement, or Homebrew Python 3.9+ (`python3 --version`).
-- Alibaba DashScope API key for realtime ASR (`DASHSCOPE_API_KEY`)
+- Alibaba DashScope API key (`DASHSCOPE_API_KEY`) with access to the selected streaming ASR model (default: `qwen-audio-4-asr-streaming`)
 - Optional: OpenAI-compatible LLM API key for polishing and English translation (disable via `llm.enabled: false` for raw ASR only)
 
 ## Quick Start
@@ -153,7 +153,7 @@ This example uses the same environment variable for ASR and the LLM. For `qwen-f
 
 ```json
 {
-  "asr": { "apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY" },
+  "asr": { "provider": "dashscope-inference", "apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY" },
   "llm": { "enabled": false }
 }
 ```
@@ -162,19 +162,26 @@ This returns raw transcripts without polishing, numerical rewriting, translation
 
 ## Configuration Reference
 
-Edit `~/.config/echo/config.json` or set `ECHO_CONFIG_DIR` to use another directory. The tables show fresh-install defaults. Missing or `null` fields generally use defaults, except for the reasoning and translation bindings described below. Wrong types and out-of-range numbers fail to load. Decimal values must be finite. Ranges include both endpoints unless noted.
+Edit `~/.config/echo/config.json` or set `ECHO_CONFIG_DIR` to use another directory. The tables show fresh-install defaults. Missing or `null` fields generally use defaults, subject to the ASR, reasoning and translation binding rules below. Wrong types and out-of-range numbers fail to load. Decimal values must be finite. Ranges include both endpoints unless noted.
 
 ### Speech recognition (`asr`)
 
+With no config file, Echo uses DashScope Inference and `qwen-audio-4-asr-streaming`. Upgrading does not rewrite an existing file. An empty JSON object (`{}`), a missing, null or empty `asr` section, a key alone, or a proxy path such as `/asr` keeps Realtime. When `provider` is omitted or null, only the exact path `/api-ws/v1/inference` selects Inference (ignoring case and trailing slashes). An explicit provider takes precedence.
+
+To switch, set `asr.provider` to `"dashscope-inference"` or, to switch back, `"dashscope-realtime"`. Keep your credentials. For the standard service, remove both `endpoint` and `model` from that object so Echo picks the matching pair. Explicit values, including blank strings, are not replaced. For a proxy, keep its URL and specify the matching protocol and model. Check the result with `swift run echo-cli doctor`.
+
+- Inference uses the defaults below. For another compatible model, such as `qwen-audio-3.1-asr-flash-streaming`, change `model` only.
+- Realtime defaults to `qwen3-asr-flash-realtime` at `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime`. Changing `model` does not rewrite the URL query.
+
 | Field | Default | Meaning and accepted values |
 | --- | --- | --- |
-| `asr.provider` | `"dashscope-realtime"` | Provider identifier. The current client implements the DashScope realtime protocol. |
-| `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime` | WebSocket URL (`ws` or `wss`) with a host and no embedded credentials. Use `wss` for remote services. |
-| `asr.model` | `"qwen3-asr-flash-realtime"` | Model name. Changing this field alone does not rewrite the model in the endpoint URL. |
+| `asr.provider` | `"dashscope-inference"` | WebSocket protocol: `dashscope-inference` or `dashscope-realtime`. |
+| `asr.endpoint` | `wss://dashscope.aliyuncs.com/api-ws/v1/inference` | WebSocket URL (`ws` or `wss`) with a host and no embedded credentials. Use `wss` for remote services. |
+| `asr.model` | `"qwen-audio-4-asr-streaming"` | Inference sends this name in `run-task` and rejects a blank value. |
 | `asr.apiKey` | `""` | A nonblank key takes priority over the environment. |
 | `asr.apiKeyEnv` | `"DASHSCOPE_API_KEY"` | Name of the fallback environment variable. |
-| `asr.vadThreshold` | `0.2` | Server voice activity threshold, `-1.0` to `1.0`. Lower values increase sensitivity. |
-| `asr.vadSilenceMs` | `800` | Server pause for ending an utterance, 200–6000 ms (integer). Does not stop recording. |
+| `asr.vadThreshold` | `0.2` | `dashscope-realtime` only: server voice activity threshold, `-1.0` to `1.0`. Lower values increase sensitivity. |
+| `asr.vadSilenceMs` | `800` | Both protocols: pause for ending an utterance, 200–6000 ms (integer). Does not stop recording. |
 
 ### Polishing and translation (`llm`)
 
@@ -203,7 +210,7 @@ Long transcripts split at paragraph or sentence boundaries where possible and re
 
 | Field | Default | Meaning and accepted values |
 | --- | --- | --- |
-| `asr` / `llm` | Objects above | Partial objects are accepted. See the legacy reasoning rules above. |
+| `asr` / `llm` | Objects above | Partial objects are accepted. See the ASR and reasoning compatibility rules above. |
 | `hotkeyMode` | `"hybrid"` | Tap or hold; `"toggle"` ignores releases. |
 | `hotkey` | `Option+Space`, `Option+E` | Primary binding object or array. Missing or null uses defaults; an empty array is invalid. |
 | `translateHotkey` | `Option+Shift+Space`, `Option+Shift+E` | English binding object or array. Omit for defaults; null or an empty array disables this group. |
@@ -253,7 +260,7 @@ K8S -> Kubernetes
 Swfit → Swift
 ```
 
-Echo reloads vocabulary at the start of each recording. Terms help the ASR service recognize names; mappings guide the LLM. Use only terms you can share with your providers.
+Echo reloads the file at the start of each recording. ASR gets standalone terms and the correct side of each mapping, not the mishearing. Inference sends them as instant hotwords (weight 4) in `parameters.vocabulary`; no cloud vocabulary setup is required. Echo ignores case when removing duplicates, skips terms longer than 64 characters and sends up to 2,000 terms totaling at most 20,000 characters. Realtime uses up to 4,000 characters of context in `corpus.text`. The LLM receives the full glossary and mappings. Include only terms you can share with these providers.
 
 ## Troubleshooting & `latency.log` Diagnostics
 
@@ -279,16 +286,16 @@ The app keeps up to 1,000 lines in `~/.config/echo/latency.log`. It omits transc
 | `dur`, `total`, `asr`, `llm` | Recording length in seconds, total time after stop, recognition finalization and model processing. Compare `asr` and `llm` to locate a delay. |
 | `reconnect`, `chunks` | Reconnection count and number of text chunks. |
 | `asr_end`, `phase` | Termination reason and last ASR phase. `ready_timeout` means the connection was not ready; `finish_ack_timeout` means the final acknowledgement did not arrive in time. |
-| `att`, `open`, `ready` | Connection attempts, current attempt's WebSocket opening time and time to first readiness. `ack` indicates server confirmation; `fb` indicates fallback after waiting. |
+| `att`, `open`, `ready` | Connection attempts, current attempt's WebSocket opening time and time to first readiness. `ack` indicates server confirmation; `fb` indicates fallback after waiting (Realtime only). |
 | `tx`, `pend`, `drop` | Audio bytes sent, pending and dropped due to buffer overflow, excluding trailing silence. At 16 kHz mono PCM16, 96,000 pending bytes represent three seconds of audio. |
 | `fin`, `ack` | Finish-send state / whether a finish event arrived (1 or 0), and time from sending to acknowledgement. |
 | `ws`, `net` | Peer close code and sanitized transport or HTTP code. |
 
-While recording, Echo reconnects after a stalled connection or configuration send (2.5 seconds) or a stalled audio send (3 seconds). After stop, readiness has a 4-second budget within an 8-second finalization limit. An early server finish or an empty transcript after reconnection keeps the WAV in `recordings/pending/`.
+While recording, Echo reconnects after a stalled handshake (2.5 seconds, including the wait for `task-started` on Inference) or a stalled audio send (3 seconds). After stop, readiness has a 4-second budget within an 8-second finalization limit. An early server finish or an empty transcript after reconnection keeps the WAV in `recordings/pending/`.
 
 ## CLI & Offline Verification
 
-`doctor` and `history` are read-only and work offline. `history` shows timings stored in history, not `latency.log`.
+`doctor` and `history` are read-only and work offline. `doctor` shows the ASR protocol, model and endpoint without URL credentials or query parameters. `history` shows timings stored in history, not `latency.log`.
 
 ```bash
 swift run echo-cli doctor
@@ -296,6 +303,8 @@ swift run echo-cli history
 ```
 
 The `polish` and `replay` commands contact configured providers. Use an isolated `ECHO_CONFIG_DIR` and authorized samples. Replay uses temporary history and recordings unless you explicitly pass `--save-history`. Add `--translate` to either command for English output.
+
+Without `--config`, `scripts/benchmark-samples.py` uses the new-install ASR and reasoning settings from [config.example.json](config.example.json) and an empty vocabulary. Pass `--config` to benchmark an existing setup with its vocabulary and compatibility rules. Benchmarks use environment credentials, not keys stored in the file.
 
 Run all offline tests with `swift run echo-tests`. Use `swift run echo-tests --filter <pattern>` for a case-insensitive substring of a test name. `--list` prints matching names without running them; `-h` shows help. No match exits with status 1; malformed arguments exit with 2.
 

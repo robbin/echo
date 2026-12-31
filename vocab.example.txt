@@ -1,6 +1,8 @@
 # Echo 个人词表（支持纯词条与 错词 -> 正确词 映射）
 # 1. 每行一个词条，空行与 # 开头为注释
-# 2. 录音开始时自动注入 ASR 上下文，润色时注入 LLM 系统提示词
+# 2. 每次录音开始时重新加载。只将纯词条和映射右侧的正确词发送给百炼 ASR：
+#    Inference 使用即时热词（默认权重 4，无需预建词表），Realtime 使用声学上下文。
+# 3. 整理或翻译时，LLM 会收到词条和完整纠错映射。请只填写可与服务商分享的内容。
 
 # 常用技术术语与工具名
 Echo
@@ -15,6 +17,7 @@ Kubernetes
 Tailscale
 Cloudflare
 DeepSeek
+Qwen-Audio-4-ASR
 Qwen3-ASR
 Ollama Cloud
 

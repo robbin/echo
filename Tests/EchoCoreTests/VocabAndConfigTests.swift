@@ -76,7 +76,10 @@ extension TestRunner {
                        inference.model == "qwen-audio-4-asr-streaming" &&
                        inference.endpoint == "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
                        "inference constructor defaults or normalization incorrect")
-            try expect(ASRConfig(provider: "unknown").resolvedProvider == nil, "unsupported provider silently accepted")
+            try expect(ASRConfig() == inference && EchoConfig().asr == inference, "new installs must use inference")
+            let unsupported = ASRConfig(provider: "unknown")
+            try expect(unsupported.resolvedProvider == nil && unsupported.endpoint == inference.endpoint &&
+                       unsupported.model == inference.model, "invalid provider accepted or wrong constructor fallback")
             for provider in ASRProvider.allCases {
                 try expect(ASRProvider.inferredFromEndpoint(provider.defaultEndpoint) == provider,
                            "default endpoint not recognized")
@@ -495,10 +498,12 @@ extension TestRunner {
             let decoder = JSONDecoder()
             let omitted = try decoder.decode(EchoConfig.self, from: Data(#"{"asr":{}}"#.utf8))
             let legacy = LLMConfig(disableThinking: true, reasoningEffort: "none", translateReasoningEffort: nil)
-            try expect(omitted == EchoConfig(llm: legacy), "missing LLM block or empty ASR/hotkey lost defaults")
+            let realtime = ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue)
+            try expect(omitted == EchoConfig(asr: realtime, llm: legacy), "missing LLM block or empty ASR/hotkey lost defaults")
             let fields = #"{"asr":{"apiKey":"fixture","vadThreshold":0.3},"hotkey":{"key":"r"}}"#
             let customFields = try decoder.decode(EchoConfig.self, from: Data(fields.utf8))
-            try expect(customFields.asr == ASRConfig(apiKey: "fixture", vadThreshold: 0.3), "partial ASR mismatch")
+            try expect(customFields.asr == ASRConfig(provider: realtime.provider, apiKey: "fixture", vadThreshold: 0.3),
+                       "partial ASR mismatch")
             try expect(customFields.hotkey == [HotkeyConfig(key: "r")], "missing default modifiers")
             let modifiers = try decoder.decode(HotkeyConfig.self, from: Data(#"{"modifiers":["shift"]}"#.utf8))
             try expect(modifiers == HotkeyConfig(modifiers: ["shift"]), "missing default key")
@@ -528,8 +533,9 @@ extension TestRunner {
             try expect(config == EchoConfig(vocabPath: "~/.config/echo/vocab.txt") && config.llm == defaults,
                        "example differs from new install")
             try withConfigDirectory(root.appendingPathComponent("new-install")) {
-                try expect(try ConfigLoader.load().llm == defaults, "initial load used legacy defaults")
-                try expect(try ConfigLoader.readIfPresent()?.llm == defaults, "first save lost translation effort")
+                let fresh = try ConfigLoader.load()
+                try expect(fresh.asr == config.asr && fresh.llm == defaults, "initial load used legacy defaults")
+                try expect(try ConfigLoader.readIfPresent() == fresh, "first save lost ASR or reasoning defaults")
             }
         }
 
@@ -646,6 +652,8 @@ extension TestRunner {
             }
             """
             let decoded = try JSONDecoder().decode(EchoConfig.self, from: Data(legacyJSON.utf8))
+            try expect(decoded.asr == ASRConfig(provider: ASRProvider.dashscopeRealtime.rawValue),
+                       "explicit legacy settings changed")
             try expect(decoded.hotkey == [HotkeyConfig()] && decoded.hotkeyMode == .hybrid,
                        "legacy shortcut changed or extra binding added")
             try expect(decoded.interactionSounds == false, "interactionSounds should default to false")

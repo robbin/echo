@@ -47,8 +47,11 @@ class BenchmarkTests(unittest.TestCase):
     def test_snapshot_new_install_and_legacy_reasoning(self):
         config, vocab = bench.snapshot(None)
         self.assertEqual(vocab, b"")
-        self.assertEqual(json.loads(config), {"llm": {"disableThinking": False, "reasoningEffort": "low",
-                                                    "translateReasoningEffort": "high"}})
+        self.assertEqual(json.loads(config), {
+            "asr": {"provider": "dashscope-inference", "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+                    "model": "qwen-audio-4-asr-streaming"},
+            "llm": {"disableThinking": False, "reasoningEffort": "low", "translateReasoningEffort": "high"},
+        })
         self.assertEqual(bench.requested_effort(config, False), "low")
         self.assertEqual(bench.requested_effort(config, True), "high")
         with tempfile.TemporaryDirectory() as temp:
@@ -323,6 +326,33 @@ class BenchmarkTests(unittest.TestCase):
                     params = json.loads(bench.snapshot(config)[0])
                     self.assertEqual(params["asr"], {"apiKey": "", "apiKeyEnv": "DASHSCOPE_API_KEY"})
                     self.assertEqual(params["llm"], {"baseUrl": url, "apiKey": "", "apiKeyEnv": expected})
+
+    def test_explicit_asr_snapshot_preserves_protocol_and_legacy_omissions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.json"
+            path.write_text("{}")
+            self.assertNotIn("asr", json.loads(bench.snapshot(path)[0]))
+            for asr in [
+                {}, {"endpoint": "wss://dashscope.aliyuncs.com/asr"},
+                {"provider": "dashscope-inference", "model": "qwen-audio-3.1-asr-flash-streaming",
+                 "endpoint": "wss://dashscope-intl.aliyuncs.com/api-ws/v1/inference", "vadSilenceMs": 1200},
+                {"endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference"}
+            ]:
+                with self.subTest(asr=asr):
+                    path.write_text(json.dumps({"asr": dict(asr, apiKey="unused", apiKeyEnv="OTHER")}))
+                    snapshot, _ = bench.snapshot(path)
+                    self.assertEqual(json.loads(snapshot)["asr"], dict(asr, apiKey="", apiKeyEnv="DASHSCOPE_API_KEY"))
+
+    def test_template_cannot_redirect_default_asr_credentials(self):
+        template = json.loads((bench.REPO_ROOT / "config.example.json").read_text())
+        with tempfile.TemporaryDirectory() as temp, patch.object(bench, "REPO_ROOT", Path(temp)):
+            for url in ["wss://dashscope.aliyuncs.com.invalid/api-ws/v1/inference",
+                        "ws://dashscope.aliyuncs.com/api-ws/v1/inference",
+                        "wss://dashscope.aliyuncs.com/api-ws/v1/inference?token=private"]:
+                with self.subTest(url=url), self.assertRaises(bench.KeyEnvError):
+                    template["asr"]["endpoint"] = url
+                    (Path(temp) / "config.example.json").write_text(json.dumps(template))
+                    bench.snapshot(None)
 
     def test_asr_snapshot_only_trusts_standard_wss_endpoints(self):
         with tempfile.TemporaryDirectory() as temp:
